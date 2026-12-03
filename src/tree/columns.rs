@@ -631,11 +631,12 @@ fn size(probe: Probe, record: &Record<'_>, file_type: Kind, scratch: &mut Vec<u8
 
     match probe.disk_usage {
         DiskUsage::Logical => Some(stat.size),
-        // Unix: allocated blocks, which is what `filesize` reports for a Unix entry.
         #[cfg(unix)]
         DiskUsage::Physical => Some(stat.blocks * Stat::BLOCK_BYTES),
-        #[cfg(not(unix))]
-        DiskUsage::Physical => Some(filesize::file_real_size(record.path).unwrap_or(stat.size)),
+        #[cfg(windows)]
+        DiskUsage::Physical => {
+            Some(crate::fs::stat::allocated_size(record.path).unwrap_or(stat.size))
+        },
         DiskUsage::Line => line_count::from_file(record.open().ok()?, hint, scratch),
         DiskUsage::Word => word_count::from_file(record.open().ok()?, hint, scratch),
         #[cfg(unix)]
