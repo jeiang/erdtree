@@ -2,14 +2,13 @@
 
 ## Supported Versions
 
-
 | Version | Supported          |
 | ------- | ------------------ |
-| 3.x.x   | :white_check_mark: |
-| 2.x.x   | :x:                |
-| 1.8.x   | :x:                |
-| < 1.8.1 | :x:                |
+| 4.x.x   | :white_check_mark: |
+| < 4.0   | :x:                |
+
+Versions before 4.0 are upstream [erdtree](https://github.com/solidiquis/erdtree); report issues in them there.
 
 ## Reporting a Vulnerability
 
-If you come across a security vulnerability please contact `benjamin.van.nguyen@gmail.com` or [submit a private report](https://docs.github.com/en/code-security/security-advisories/guidance-on-reporting-and-writing/privately-reporting-a-security-vulnerability).
+Report a vulnerability through a [private security advisory](https://github.com/jeiang/erdtree/security/advisories/new).
