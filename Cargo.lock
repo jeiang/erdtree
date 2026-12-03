@@ -284,7 +284,6 @@ dependencies = [
  "lscolors",
  "nu-ansi-term",
  "regex",
- "same-file",
  "strip-ansi-escapes",
  "tempfile",
  "terminal_size",
