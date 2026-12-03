@@ -1,8 +1,4 @@
 use crate::{context::Context, sync::unpoisoned};
-use crossterm::{
-    QueueableCommand, cursor,
-    terminal::{self, ClearType},
-};
 use std::{
     io::{self, Write},
     process,
@@ -17,6 +13,15 @@ use std::{
 
 /// How often the indicator redraws the entry count.
 const REFRESH: Duration = Duration::from_millis(50);
+
+/// Saves the cursor position (DECSC) and hides the cursor.
+const SAVE_AND_HIDE: &[u8] = b"\x1b7\x1b[?25l";
+
+/// Restores the cursor position saved by [`SAVE_AND_HIDE`] (DECRC).
+const RESTORE: &[u8] = b"\x1b8";
+
+/// Clears the line, restores the saved cursor position and shows the cursor.
+const CLEAR_AND_SHOW: &[u8] = b"\x1b[2K\x1b8\x1b[?25h";
 
 /// Exit status after an interrupt: 128 + `SIGINT`, as a shell reports it.
 const INTERRUPTED: i32 = 130;
@@ -154,12 +159,13 @@ impl Indicator {
             ctrlc::set_handler(move || interrupt(&shared))?;
 
             *hidden = true;
-            stdout.queue(cursor::SavePosition)?.queue(cursor::Hide)?;
+            stdout.write_all(SAVE_AND_HIDE)?;
         }
 
         self.count = count;
         write!(stdout, "Indexing {count} files...")?;
-        stdout.queue(cursor::RestorePosition)?.flush()?;
+        stdout.write_all(RESTORE)?;
+        stdout.flush()?;
         Ok(())
     }
 
@@ -192,9 +198,6 @@ fn interrupt(hidden: &Mutex<bool>) {
 
 /// Clears the indicator line and shows the cursor at the position saved before the first draw.
 fn restore(stdout: &mut impl Write) -> io::Result<()> {
-    stdout
-        .queue(terminal::Clear(ClearType::CurrentLine))?
-        .queue(cursor::RestorePosition)?
-        .queue(cursor::Show)?
-        .flush()
+    stdout.write_all(CLEAR_AND_SHOW)?;
+    stdout.flush()
 }
