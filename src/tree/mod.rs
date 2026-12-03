@@ -231,9 +231,8 @@ impl Tree {
 
         // Any parent-first order serves `prune` and `hide_small`.
         let parent_first = (filters.prune || filters.min_size.is_some()).then(|| {
-            topo::by_depth(&tree.cols.depth).unwrap_or_else(|| {
-                topo::preorder(children, root, &alive, &tree.cols.depth, u32::MAX)
-            })
+            topo::by_depth(&tree.cols.depth)
+                .expect("a distance from the root is below the number of nodes")
         });
         let parent_first = parent_first.as_deref().unwrap_or_default();
 
