@@ -15,12 +15,11 @@ use ignore::{
     overrides::Override,
 };
 use std::{
-    collections::HashMap,
-    ffi::{OsStr, OsString},
+    ffi::OsStr,
     fs::File,
     io::{self, BufRead},
     path::{Path, PathBuf},
-    sync::{Arc, OnceLock, RwLock, Weak},
+    sync::{Arc, OnceLock},
 };
 
 /// Which kinds of rules apply. Of the options `erd` passes to [`ignore::WalkBuilder`], only
@@ -63,8 +62,6 @@ pub struct Rules {
 /// What every directory of one walk shares.
 #[derive(Debug)]
 struct Common {
-    /// Matchers already built for ancestor directories.
-    compiled: RwLock<HashMap<OsString, Weak<Inner>>>,
     overrides: Override,
     /// Git's global gitignore, read when a repository is first seen: building it compiles a
     /// regular expression, which a walk outside any repository never needs.
@@ -85,14 +82,13 @@ impl Common {
 #[derive(Debug)]
 struct Inner {
     common: Arc<Common>,
+    /// The directory, for the loop check of the path-based walk.
+    #[cfg(not(fd_walk))]
     dir: PathBuf,
     /// Device and inode of `dir`, for symlink loop detection; `None` if unknown.
     #[cfg(fd_walk)]
     ident: Option<Ident>,
     parent: Option<Arc<Self>>,
-    /// The canonical path given to [`Rules::add_parents`]; used to match against the ignore files
-    /// of the root's ancestors.
-    absolute_base: Option<Arc<PathBuf>>,
     is_absolute_parent: bool,
     ignore_matcher: Gitignore,
     git_ignore_matcher: Gitignore,
@@ -160,16 +156,15 @@ impl Rules {
         Self {
             inner: Arc::new(Inner {
                 common: Arc::new(Common {
-                    compiled: RwLock::new(HashMap::new()),
                     overrides,
                     git_global: OnceLock::new(),
                     cwd,
                 }),
+                #[cfg(not(fd_walk))]
                 dir: PathBuf::new(),
                 #[cfg(fd_walk)]
                 ident: None,
                 parent: None,
-                absolute_base: None,
                 is_absolute_parent: true,
                 ignore_matcher: Gitignore::empty(),
                 git_ignore_matcher: Gitignore::empty(),
@@ -183,46 +178,24 @@ impl Rules {
         }
     }
 
-    /// Adds the rules of every ancestor of `path`. Only valid on [`Rules::root`].
-    pub fn add_parents(&self, path: &Path) -> Self {
+    /// Adds the rules of every ancestor of `root`, the directory the walk starts at (canonical,
+    /// as `erd` gives it, so that ancestors are the real ones). Only valid on [`Rules::root`].
+    pub fn add_parents(&self, root: &Path) -> Self {
         let opts = self.inner.opts;
-
-        let Ok(absolute_base) = path.canonicalize().map(Arc::new) else {
-            return self.clone();
-        };
-
-        let mut parents = vec![];
-        let mut path = absolute_base.as_path();
-        while let Some(parent) = path.parent() {
-            parents.push(parent);
-            path = parent;
-        }
+        let parents: Vec<&Path> = root.ancestors().skip(1).collect();
 
         let mut rules = self.clone();
         for parent in parents.into_iter().rev() {
-            let compiled = &self.inner.common.compiled;
-            let lock = || crate::sync::unpoisoned(compiled.write());
-
-            let prebuilt = lock()
-                .get(parent.as_os_str())
-                .and_then(Weak::upgrade)
-                .filter(|inner| inner.absolute_base.as_deref() == Some(&*absolute_base));
-            if let Some(prebuilt) = prebuilt {
-                rules = Self { inner: prebuilt };
-                continue;
-            }
-
             let mut inner = rules.child_inner(parent, Found::ALL, None, None);
             inner.is_absolute_parent = true;
-            inner.absolute_base = Some(Arc::clone(&absolute_base));
             // `child_inner` already looked for `.git` and `.jj`. As upstream does, an ancestor
             // of the root only counts as a repository when `.gitignore` files are read, though
             // walked directories count either way.
             inner.has_git = opts.respect_ignore && inner.has_git;
 
-            let inner = Arc::new(inner.derive());
-            lock().insert(parent.as_os_str().to_os_string(), Arc::downgrade(&inner));
-            rules = Self { inner };
+            rules = Self {
+                inner: Arc::new(inner.derive()),
+            };
         }
 
         rules
@@ -294,11 +267,11 @@ impl Rules {
 
         Inner {
             common: Arc::clone(&self.inner.common),
+            #[cfg(not(fd_walk))]
             dir: dir.to_path_buf(),
             #[cfg(fd_walk)]
             ident: stat.map(|stat| (stat.dev, stat.ino)),
             parent: Some(Arc::clone(&self.inner)),
-            absolute_base: self.inner.absolute_base.clone(),
             is_absolute_parent: false,
             ignore_matcher,
             git_ignore_matcher,
@@ -384,36 +357,11 @@ impl Rules {
             visit(ig, path);
         }
 
-        if let Some(abs_parent_path) = self.inner.absolute_base.as_deref() {
-            let topmost = self
-                .parents()
-                .take_while(|ig| !ig.is_absolute_parent)
-                .last();
-
-            // Upstream rewrites `path` relative to the topmost walked directory and joins it onto
-            // the canonical root. When that directory is the canonical root itself, as for every
-            // walk `erd` starts, the rewrite is the identity, so the allocation is skipped.
-            let rebased;
-            let path = match topmost {
-                Some(ig) if ig.dir.as_path() == abs_parent_path.as_path() => path,
-                Some(ig) if ig.dir.as_path() == Path::new(".") => {
-                    rebased = abs_parent_path.join(path);
-                    rebased.as_path()
-                },
-                topmost => {
-                    let relative = topmost.map_or(path, |ig| {
-                        let without_dot_slash = strip_if_is_prefix("./", ig.dir.as_path());
-                        let relative_base = strip_if_is_prefix(without_dot_slash, path);
-                        strip_if_is_prefix("/", relative_base)
-                    });
-                    rebased = abs_parent_path.join(relative);
-                    rebased.as_path()
-                },
-            };
-
-            for ig in self.parents().skip_while(|ig| !ig.is_absolute_parent) {
-                visit(ig, path);
-            }
+        // Upstream matches the ancestors of the root against `path` rewritten relative to the
+        // topmost walked directory and joined onto the canonical root. The walk starts at the
+        // canonical root, so the rewrite gives `path` back.
+        for ig in self.parents().skip_while(|ig| !ig.is_absolute_parent) {
+            visit(ig, path);
         }
 
         let m_global = if any_git {
@@ -560,8 +508,4 @@ fn strip_prefix<'a, P: AsRef<Path> + ?Sized>(prefix: &'a P, path: &'a Path) -> O
     {
         path.strip_prefix(prefix).ok()
     }
-}
-
-fn strip_if_is_prefix<'a, P: AsRef<Path> + ?Sized>(prefix: &'a P, path: &'a Path) -> &'a Path {
-    strip_prefix(prefix, path).unwrap_or(path)
 }
