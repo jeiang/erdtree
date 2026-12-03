@@ -85,7 +85,12 @@ mod test {
 
     /// The UTC offset `localtime_r` gives at `secs`.
     fn libc_offset(secs: i64) -> i32 {
-        let time = libc::time_t::try_from(secs).unwrap();
+        // The type of `time` comes from `localtime_r`: naming `time_t` is deprecated on musl.
+        #[allow(
+            clippy::useless_conversion,
+            reason = "`time_t` is 32 bits on some targets"
+        )]
+        let time = secs.try_into().unwrap();
         // SAFETY: `tm` is plain data that `localtime_r` fills; both pointers are valid.
         let tm = unsafe {
             let mut tm: libc::tm = std::mem::zeroed();
