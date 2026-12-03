@@ -59,7 +59,7 @@ pub struct Context {
     #[arg(short = 'C', long, value_enum, default_value_t)]
     pub color: Coloring,
 
-    /// Print physical or logical file size
+    /// Which metric sizes are shown in
     #[arg(short, long, value_enum, default_value_t)]
     pub disk_usage: DiskUsage,
 
@@ -220,7 +220,7 @@ pub struct Context {
     pub no_report: bool,
 
     /// Add the number of entries skipped by hidden, gitignore, '--exclude' and '--no-git' rules
-    /// to the summary; an ignored directory counts once. Reads each walked directory again
+    /// to the summary; an ignored directory counts once
     #[arg(long)]
     pub report_ignored: bool,
 
