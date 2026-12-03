@@ -3,7 +3,7 @@ use clap::{
     ArgGroup, ArgMatches, Command, CommandFactory, builder::ArgAction, parser::ValueSource,
 };
 use std::{
-    ffi::{OsStr, OsString},
+    ffi::OsString,
     path::PathBuf,
 };
 
@@ -78,14 +78,15 @@ fn merge(
     config_args: &ArgMatches,
 ) -> Result<Vec<OsString>, Error> {
     let mut final_args = Vec::new();
+    let mut dirs = Vec::new();
 
     for arg in cmd.get_arguments() {
         let arg_id = arg.get_id();
         let id_str = arg_id.as_str();
 
         if id_str == "dir" {
-            if let Some(dirs) = user_args.try_get_many::<PathBuf>(id_str)? {
-                final_args.extend(dirs.map(OsString::from));
+            if let Some(given) = user_args.try_get_many::<PathBuf>(id_str)? {
+                dirs.extend(given.map(OsString::from));
             }
             continue;
         }
@@ -102,38 +103,35 @@ fn merge(
             continue;
         }
 
-        let Some(key) = arg.get_long().map(|l| format!("--{l}")).map(OsString::from) else {
+        let Some(long) = arg.get_long() else {
             continue;
         };
 
-        match arg.get_action() {
-            ArgAction::SetTrue => {
-                if argument_source
-                    .try_get_one::<bool>(id_str)?
-                    .is_some_and(|b| *b)
-                {
-                    final_args.push(key);
-                }
-            },
-            ArgAction::SetFalse => {},
-            ArgAction::Append => {
-                // Repeatable options need the key before every value.
-                let Ok(Some(raw)) = argument_source.try_get_raw(id_str) else {
-                    continue;
-                };
-                for value in raw {
-                    final_args.push(key.clone());
-                    final_args.push(value.to_os_string());
-                }
-            },
-            _ => {
-                let Ok(Some(raw)) = argument_source.try_get_raw(id_str) else {
-                    continue;
-                };
-                final_args.push(key);
-                final_args.extend(raw.map(OsStr::to_os_string));
-            },
+        if matches!(arg.get_action(), ArgAction::SetTrue) {
+            if argument_source
+                .try_get_one::<bool>(id_str)?
+                .is_some_and(|b| *b)
+            {
+                final_args.push(OsString::from(format!("--{long}")));
+            }
+            continue;
         }
+
+        // `--key=value` keeps a value that starts with `-` a value.
+        let Ok(Some(raw)) = argument_source.try_get_raw(id_str) else {
+            continue;
+        };
+        for value in raw {
+            let mut pair = OsString::from(format!("--{long}="));
+            pair.push(value);
+            final_args.push(pair);
+        }
+    }
+
+    // After `--`, a directory that starts with `-` stays a directory.
+    if !dirs.is_empty() {
+        final_args.push(OsString::from("--"));
+        final_args.extend(dirs);
     }
 
     Ok(final_args)

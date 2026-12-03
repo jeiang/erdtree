@@ -203,3 +203,22 @@ fn usage_errors_and_help_are_unchanged_with_and_without_config() {
         assert!(out.starts_with("erdtree "), "{out}");
     }
 }
+
+/// Values and directories that start with `-` keep their meaning when a config file is merged.
+#[test]
+fn merged_args_keep_leading_dashes() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let root = tmp.path().join("-x");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("-a.txt"), "a").unwrap();
+    std::fs::write(root.join("b.txt"), "b").unwrap();
+
+    let out = Erd::new()
+        .config("level = 1\n")
+        .current_dir(tmp.path())
+        .args(["--pattern=-a", "--", "-x"])
+        .ok()
+        .stdout();
+    assert!(out.contains("-a.txt") && out.contains("-x"), "{out}");
+    assert!(!out.contains("b.txt"), "{out}");
+}
