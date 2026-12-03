@@ -50,7 +50,6 @@ Pitfalls:
 | `tests/` | Integration tests (one target per file), `tests/data/` fixtures |
 | `example/` | `.erdtree.toml` (with `du`/`ls`/`rs` profiles) |
 | `assets/` | README screenshots only |
-| `scripts/performance_metrics.sh` | macOS-only, needs root, purges disk cache, times `target/release/erd <args>` |
 | `bench/` | Performance ratchet harness: `corpus.py` builds the frozen corpora (in `~/.cache/erd-bench`, outside any git checkout), `cases.json` lists the cases, `run.py` checks output byte-identical to a reference binary and times both interleaved |
 
 ## Development Commands
