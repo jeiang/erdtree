@@ -40,7 +40,7 @@ pub fn for_each_chunk_in(
         filled += n;
         total += n as u64;
 
-        match std::str::from_utf8(&buf[..filled]) {
+        match validate(&buf[..filled]) {
             Ok(s) => {
                 f(s);
                 filled = 0;
@@ -54,7 +54,7 @@ pub fn for_each_chunk_in(
                     return None;
                 }
                 let valid = e.valid_up_to();
-                f(std::str::from_utf8(&buf[..valid]).ok()?);
+                f(validate(&buf[..valid]).ok()?);
 
                 if total == size {
                     // A truncated character ends the file.
@@ -65,6 +65,19 @@ pub fn for_each_chunk_in(
                 filled -= valid;
             },
         }
+    }
+}
+
+/// `bytes` as UTF-8, checking ASCII first: text files are mostly ASCII, `is_ascii` is inlined
+/// here, and `str::from_utf8` from the precompiled `core` ran up to 1.5 times slower depending
+/// on where the linker placed it.
+#[inline]
+const fn validate(bytes: &[u8]) -> Result<&str, std::str::Utf8Error> {
+    if bytes.is_ascii() {
+        // SAFETY: ASCII is valid UTF-8.
+        Ok(unsafe { std::str::from_utf8_unchecked(bytes) })
+    } else {
+        std::str::from_utf8(bytes)
     }
 }
 
