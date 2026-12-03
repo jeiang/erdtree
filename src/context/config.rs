@@ -144,7 +144,8 @@ fn candidates() -> Vec<PathBuf> {
         .map(PathBuf::from)
         .into_iter()
         .chain(
-            dirs::config_dir()
+            env::var_os("APPDATA")
+                .map(PathBuf::from)
                 .into_iter()
                 .flat_map(|d| in_erdtree_dir(&d.join(ERDTREE_DIR))),
         )
