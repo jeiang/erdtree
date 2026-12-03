@@ -1,7 +1,7 @@
 use crate::disk_usage::units::PREFIXES;
 use lscolors::LsColors;
 use nu_ansi_term::{Color, Style};
-use std::{sync::OnceLock, thread::JoinHandle};
+use std::thread::JoinHandle;
 
 /// `LS_COLORS` style of a directory entry.
 pub mod entry;
@@ -96,13 +96,11 @@ impl Glyphs {
     }
 }
 
-/// The theme of the run, kept for the whole process (walk workers hold its `LS_COLORS`); the
-/// first call builds it. If `plain`, output has no color and `LS_COLORS` is not read; otherwise
-/// it comes from `prefetched` if given (see [`prefetch_ls_colors`]).
+/// The theme of the run, kept for the whole process (walk workers hold its `LS_COLORS`). If
+/// `plain`, output has no color and `LS_COLORS` is not read; otherwise it comes from
+/// `prefetched` if given (see [`prefetch_ls_colors`]).
 pub fn init(plain: bool, prefetched: Option<LsPrefetch>) -> &'static Theme {
-    static THEME: OnceLock<Theme> = OnceLock::new();
-
-    THEME.get_or_init(|| build(plain, prefetched))
+    Box::leak(Box::new(build(plain, prefetched)))
 }
 
 /// A new theme, plain or in color.
