@@ -31,11 +31,9 @@ pub enum Type {
     Raccess,
 
     /// Creation time, newest first
-    #[value(alias("ctime"))]
     Create,
 
     /// Creation time, oldest first
-    #[value(alias("rctime"))]
     Rcreate,
 
     /// Last modification time, newest first
