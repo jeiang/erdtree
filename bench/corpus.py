@@ -160,9 +160,9 @@ def gen_links(d, rng):
 
 
 def gen_real(d, rng):
-    """Frozen APFS clone of ~/.cargo/registry/src: real crate sources (~88k entries)."""
+    """Frozen copy of ~/.cargo/registry/src: real crate sources."""
     os.rmdir(d)
-    subprocess.run(["cp", "-cRp", REAL_SRC, d], check=True)
+    shutil.copytree(REAL_SRC, d, symlinks=True)
 
 
 def gen_tiny(d, rng):
