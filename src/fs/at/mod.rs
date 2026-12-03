@@ -380,8 +380,7 @@ pub(super) mod test {
         }
     }
 
-    /// Bytes with a NUL inside give `EINVAL` whether they fit the stack buffer or not; before,
-    /// short ones were cut at the NUL.
+    /// Bytes with a NUL inside give `EINVAL` whether they fit the stack buffer or not.
     #[test]
     fn c_strings_refuse_interior_nul() {
         let ok = |bytes: &[u8]| with_cstr(bytes, |c| Ok(c.to_bytes().len()));

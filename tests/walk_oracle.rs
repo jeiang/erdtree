@@ -1,6 +1,5 @@
 //! Differential tests of the walk: the entries `erd` shows must be exactly those that
-//! `ignore::WalkBuilder` yields when configured as `erd` configured it before it had its own
-//! walker. Fixtures are a handcrafted tree and seeded random trees with random ignore files.
+//! `ignore::WalkBuilder` yields when configured with the options of `erd`. Fixtures are a handcrafted tree and seeded random trees with random ignore files.
 
 use ignore::{WalkBuilder, overrides::OverrideBuilder};
 use std::{

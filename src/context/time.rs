@@ -35,7 +35,7 @@ pub enum Format {
 
 impl Format {
     /// Width of the time column: the length of a formatted timestamp in this format with a
-    /// four-digit year and a whole-minute offset; `short` keeps its earlier column of 12.
+    /// four-digit year and a whole-minute offset; `short` pads its 10 characters to 12.
     pub const fn width(self) -> usize {
         match self {
             Self::Iso => 19,

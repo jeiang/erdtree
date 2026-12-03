@@ -2,7 +2,7 @@
 //! entry to its own [`Sink`], so no per-entry synchronization occurs. Directories are distributed
 //! with per-worker LIFO stacks and a shared queue that is only used when another worker is idle.
 //!
-//! Entry selection matches [`ignore::WalkParallel`] as `erd` configured it before: the same ignore
+//! Entry selection matches [`ignore::WalkParallel`] with the options of `erd`: the same ignore
 //! rules ([`rules`]), hidden-file handling, `--exclude`/`--no-git` overrides, entry filter,
 //! depth limit, same-file-system check and symlink loop detection. Entries whose metadata cannot
 //! be read are dropped, and so are their contents.
