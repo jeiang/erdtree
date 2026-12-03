@@ -2,10 +2,7 @@ use super::{Context, config, error::Error};
 use clap::{
     ArgGroup, ArgMatches, Command, CommandFactory, builder::ArgAction, parser::ValueSource,
 };
-use std::{
-    ffi::OsString,
-    path::PathBuf,
-};
+use std::{ffi::OsString, path::PathBuf};
 
 /// Loads in arguments from both the command-line as well as the config file and reconciles
 /// identical arguments between the two using these rules:
