@@ -3,13 +3,18 @@
 
 use std::{ffi::CStr, path::Path, ptr};
 
-/// Whether the entry at `path` has extended attributes. On Linux, `at` names it relative to its
-/// open directory, which `listxattrat` (Linux 6.13) takes; without that call, or without `at`,
-/// the path is used.
-pub fn has_xattrs(path: &Path, #[cfg(target_os = "linux")] at: Option<super::at::At<'_>>) -> bool {
+/// Whether the entry at `path` has extended attributes. `at` names it relative to its open
+/// directory: on Linux for `listxattrat` (Linux 6.13), on macOS for paths too long for
+/// `listxattr`. Otherwise the path is used.
+pub fn has_xattrs(path: &Path, #[cfg(fd_walk)] at: Option<super::at::At<'_>>) -> bool {
     #[cfg(target_os = "linux")]
     if let Some(has) = at.and_then(linux::list_at) {
         return has;
+    }
+
+    #[cfg(target_os = "macos")]
+    if !super::fits_path_max(path.as_os_str().len()) {
+        return at.is_some_and(macos::list_at);
     }
 
     #[cfg(fd_walk)]
@@ -35,6 +40,33 @@ fn list(path: &CStr) -> bool {
 
         #[cfg(target_os = "macos")]
         return 0 < libc::listxattr(path.as_ptr(), ptr::null_mut::<c_char>(), 0, 0);
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod macos {
+    use crate::fs::at::At;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+    /// Whether the entry `at` has extended attributes, through a descriptor of it. `O_NONBLOCK`
+    /// keeps a FIFO from blocking the open; an entry that cannot be opened has none.
+    pub fn list_at(at: At<'_>) -> bool {
+        // SAFETY: `at.name` is NUL-terminated and outlives the call.
+        let fd = unsafe {
+            libc::openat(
+                at.dir,
+                at.name.as_ptr(),
+                libc::O_RDONLY | libc::O_NONBLOCK | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return false;
+        }
+        // SAFETY: `fd` is a new descriptor that nothing else owns.
+        let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+
+        // SAFETY: a null buffer of size 0 only asks for the size of the attribute list.
+        0 < unsafe { libc::flistxattr(fd.as_raw_fd(), std::ptr::null_mut(), 0, 0) }
     }
 }
 

@@ -86,12 +86,6 @@ pub fn budget(walker: &Walker) -> Arc<Budget> {
 /// [`crate::walk::fds`]) keeps the walk from causing this by itself, except for paths too long
 /// to open by path.
 pub fn open(path: &Path, access: &Access, budget: &Arc<Budget>) -> Option<Opened> {
-    // The path-based walk could not read a directory whose path does not fit.
-    #[cfg(target_os = "macos")]
-    if !crate::fs::fits_path_max(path.as_os_str().len()) {
-        return None;
-    }
-
     for attempt in 1..=OPEN_RETRIES {
         match open_once(path, access) {
             Err(e) if matches!(e.raw_os_error(), Some(libc::EMFILE | libc::ENFILE)) => {
@@ -174,14 +168,7 @@ impl Listing {
     }
 
     /// Metadata of entry `i`, following a symlink.
-    pub fn stat(&self, i: usize, path: &Path, fields: Fields) -> Option<Stat> {
-        #[cfg(target_os = "macos")]
-        if !crate::fs::fits_path_max(path.as_os_str().len()) {
-            return None;
-        }
-        #[cfg(target_os = "linux")]
-        let _ = path;
-
+    pub fn stat(&self, i: usize, _path: &Path, fields: Fields) -> Option<Stat> {
         at::stat_at(self.at(i)?, true, fields).ok()
     }
 

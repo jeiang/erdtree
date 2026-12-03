@@ -77,7 +77,7 @@ impl Record<'_> {
     pub fn has_xattrs(&self) -> bool {
         crate::fs::xattr::has_xattrs(
             self.path,
-            #[cfg(target_os = "linux")]
+            #[cfg(fd_walk)]
             self.at,
         )
     }
@@ -999,13 +999,6 @@ where
                 return None;
             }
 
-            // The path-based walk opened a followed directory to compare it with the walked
-            // ones, and dropped it when that failed.
-            #[cfg(target_os = "macos")]
-            if file_type.is_dir() && listing.at(i).is_none_or(|at| at::open_file(at).is_err()) {
-                return None;
-            }
-
             Some(target)
         } else {
             None
@@ -1030,14 +1023,9 @@ where
             }
         }
 
-        // A directory that will be read is stored by the job that reads it. On macOS, one whose
-        // path does not fit in `PATH_MAX` cannot be read, as erdtree once opened it by path.
-        #[cfg(target_os = "linux")]
-        let readable = true;
-        #[cfg(target_os = "macos")]
-        let readable = crate::fs::fits_path_max(path.as_os_str().len());
+        // A directory that will be read is stored by the job that reads it.
         #[cfg(fd_walk)]
-        if reported.is_dir() && may_descend && stat.is_none() && followed.is_none() && readable {
+        if reported.is_dir() && may_descend && stat.is_none() && followed.is_none() {
             return Some(Kept::Dir {
                 me: Me::Deferred(dir.id),
                 follow: false,
@@ -1056,13 +1044,8 @@ where
             path,
             stat: &stat,
             is_symlink,
-            #[cfg(target_os = "linux")]
+            #[cfg(fd_walk)]
             at: listing.at(i),
-            // Beyond `PATH_MAX` the path-based calls fail, as they once did.
-            #[cfg(target_os = "macos")]
-            at: listing
-                .at(i)
-                .filter(|_| crate::fs::fits_path_max(path.as_os_str().len())),
         })?;
 
         if !(stat.kind.is_dir() && may_descend) {
