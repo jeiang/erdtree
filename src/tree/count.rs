@@ -1,8 +1,7 @@
 use super::Node;
 use std::{
-    convert::From,
     fmt::{self, Display},
-    ops::{Add, AddAssign},
+    ops::Add,
 };
 
 /// Counts of entries by file type, for the summary line.
@@ -23,17 +22,6 @@ impl FileCount {
     }
 }
 
-impl AddAssign<Node<'_>> for FileCount {
-    fn add_assign(&mut self, rhs: Node<'_>) {
-        if rhs.is_dir() {
-            self.num_dirs += 1;
-        } else if rhs.is_symlink() {
-            self.num_links += 1;
-        } else {
-            self.num_files += 1;
-        }
-    }
-}
 impl Add<Node<'_>> for FileCount {
     type Output = Self;
     fn add(self, rhs: Node<'_>) -> Self::Output {
@@ -56,14 +44,6 @@ impl Add<Node<'_>> for FileCount {
     }
 }
 
-impl AddAssign for FileCount {
-    fn add_assign(&mut self, rhs: Self) {
-        self.num_dirs += rhs.num_dirs;
-        self.num_links += rhs.num_links;
-        self.num_files += rhs.num_files;
-        self.num_ignored += rhs.num_ignored;
-    }
-}
 impl Add for FileCount {
     type Output = Self;
     fn add(self, rhs: Self) -> Self::Output {
@@ -73,13 +53,6 @@ impl Add for FileCount {
             num_files: self.num_files + rhs.num_files,
             num_ignored: self.num_ignored + rhs.num_ignored,
         }
-    }
-}
-
-impl From<Vec<Self>> for FileCount {
-    fn from(data: Vec<Self>) -> Self {
-        data.into_iter()
-            .fold(Self::default(), |acc, datum| acc + datum)
     }
 }
 
