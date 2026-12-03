@@ -1,9 +1,18 @@
-use config::ConfigError;
+use std::path::PathBuf;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-    #[error("The configuration file is improperly formatted: {0}")]
-    InvalidFormat(#[from] ConfigError),
+    #[error("The configuration file is improperly formatted: {}: {source}", path.display())]
+    InvalidFormat {
+        path: PathBuf,
+        source: toml::de::Error,
+    },
+
+    #[error("The configuration file could not be read: {}: {source}", path.display())]
+    Read {
+        path: PathBuf,
+        source: std::io::Error,
+    },
 
     #[error("Named table '{0}' was not found in '.erdtree.toml'")]
     MissingAltConfig(String),
