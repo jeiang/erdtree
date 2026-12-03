@@ -22,7 +22,7 @@ The following are some feature highlights:
 You can think of `erdtree` as a little bit of `du`, `tree`, `find`, `wc` and `ls`.
 
 <p align="center">
-  <img src="https://github.com/solidiquis/erdtree/blob/master/assets/top_showcase.png?raw=true" alt="failed to load picture" />
+  <img src="assets/top_showcase.png" alt="failed to load picture" />
 </p>
 
 ## Table of Contents
@@ -428,7 +428,7 @@ If a symlink's target happens to be in the same file-tree as the symlink itself,
 When a symlink to a directory is followed all of the box-drawing characters of its descendants will be painted in a different color for better visual feedback:
 
 <p align="center">
-  <img src="https://github.com/solidiquis/erdtree/blob/master/assets/symfollow.png?raw=true" alt="failed to load picture" />
+  <img src="assets/symfollow.png" alt="failed to load picture" />
 </p>
 
 ### Disk usage
@@ -501,7 +501,7 @@ $ erd -y flat -d block -i -.
 ```
 
 <p align="center">
-  <img src="https://github.com/solidiquis/erdtree/blob/master/assets/du_match.png?raw=true" alt="failed to load png" />
+  <img src="assets/du_match.png" alt="failed to load png" />
 </p>
 
 For a single line with the total, like `du -s`, add `--summarize` (with one root, the same as `--level 0 --no-report`):
@@ -617,7 +617,7 @@ Icons are an opt-in feature because for icons to render properly it is required 
 If your icons look something like this:
 
 <p align="center">
-  <img src="https://github.com/solidiquis/erdtree/blob/master/assets/broken_icons.png?raw=true" alt="failed to load png" />
+  <img src="assets/broken_icons.png" alt="failed to load png" />
 </p>
 
 this means that the font you are using doesn't include the relevant glyphs. To resolve this issue download a [NerdFont](https://www.nerdfonts.com/) and hook it up to your terminal emulator.
@@ -804,7 +804,7 @@ References:
 In instances where the output does not fit the terminal emulator's window, the output itself may be rendered incoherently:
 
 <p align="center">
-  <img src="https://github.com/solidiquis/erdtree/blob/master/assets/untrunc.png?raw=true" alt="failed to load picture" />
+  <img src="assets/untrunc.png" alt="failed to load picture" />
 </p>
 
 In these situations the following may be used:
@@ -815,7 +815,7 @@ In these situations the following may be used:
 ```
 
 <p align="center">
-  <img src="https://github.com/solidiquis/erdtree/blob/master/assets/trunc.png?raw=true" alt="failed to load picture" />
+  <img src="assets/trunc.png" alt="failed to load picture" />
 </p>
 
 ### Redirecting output and colorization
@@ -840,7 +840,7 @@ If, however, the default behavior doesn't suit your needs you have control over 
 `erdtree` also supports [NO_COLOR](https://no-color.org/): a non-empty `NO_COLOR` turns color off in the default `auto` mode. `--color force` (on the command line or in `.erdtree.toml`) still colors, since arguments and configuration override `NO_COLOR`.
 
 <p align="center">
-  <img src="https://github.com/solidiquis/erdtree/blob/master/assets/colorization.png?raw=true" alt="failed to load picture" />
+  <img src="assets/colorization.png" alt="failed to load picture" />
 </p>
 
 ### Parallelism
