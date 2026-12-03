@@ -34,16 +34,6 @@ pub enum Format {
 }
 
 impl Format {
-    /// The chrono pattern of the format.
-    pub const fn pattern(self) -> &'static str {
-        match self {
-            Self::Iso => "%Y-%m-%d %H:%M:%S",
-            Self::IsoStrict => "%Y-%m-%dT%H:%M:%S%Z",
-            Self::Short => "%Y-%m-%d",
-            Self::Default => "%d %h %H:%M %y",
-        }
-    }
-
     /// Width of the time column: the length of a formatted timestamp in this format with a
     /// four-digit year and a whole-minute offset; `short` keeps its earlier column of 12.
     pub const fn width(self) -> usize {

@@ -59,7 +59,7 @@ fn iso_strict_offsets() -> Result<(), Box<dyn std::error::Error>> {
         "Asia/Kathmandu",
         "Australia/Lord_Howe",
     ] {
-        // Sandboxed builds (e.g. `nix flake check`) may lack the tz database; chrono then
+        // Sandboxed builds (e.g. `nix flake check`) may lack the tz database; erd then
         // falls back to UTC, which says nothing about offsets.
         if zone != "UTC" && !has_zone(zone) {
             eprintln!("skipping {zone}: not in the tz database");
