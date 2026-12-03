@@ -41,8 +41,8 @@ enum Rank {
     AfterExt,
 }
 
-/// Icons of whole file names. An entry ranked after the extension only applies to names whose
-/// extension has no icon.
+/// Icons of whole file names. For files, an entry ranked after the extension only applies to
+/// names whose extension has no icon; directories take any entry.
 ///
 /// Dev icons sourced from [`exa`](https://github.com/ogham/exa/blob/master/src/output/icons.rs)
 const NAME_ICONS: [(&str, Rank, &str); 41] = [

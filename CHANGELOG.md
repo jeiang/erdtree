@@ -20,6 +20,7 @@ This project adheres to [Semantic Versioning](http://semver.org/).
 - The progress indicator no longer shows "Preparing output..."; output is streamed as soon as the walk finishes.
 - `--threads 0` now means the default thread count (the available CPU cores, at most the performance cores on macOS) and applies to output too; before, it meant every available core and output was formatted on one thread.
 - `--color force` now colors even when `NO_COLOR` is set, as <https://no-color.org> asks of command-line arguments and configuration; before, a non-empty `NO_COLOR` turned color off in every mode. `NO_COLOR` still turns off the default `--color auto`.
+- With `--icons`, directories named like an entry of the name icons (`.git`, `.github`, `.vscode`, `node_modules`, `bin`, `lib`, …) show that icon instead of the folder icon.
 
 ### Removed
 - The `ctime` alias of `--time create` and the `ctime`/`rctime` aliases of `--sort create`/`rcreate`: `ctime` conventionally means the change time, but these read the creation (birth) time.
