@@ -53,12 +53,10 @@ pub struct Probe {
     follow: bool,
     /// The timestamps read and collected.
     fields: Fields,
-    /// Depth up to which long-view owner, group and xattrs are read, if any.
+    /// The long view: depth up to which owner, group and xattrs are read; `ino` and `nlink` are
+    /// collected for every entry.
     #[cfg(unix)]
     long_level: Option<usize>,
-    /// Collect `ino` and `nlink` of every entry (long view).
-    #[cfg(unix)]
-    inodes: bool,
     /// Collect the mode of every entry: the long view shows it and `--classify` marks
     /// executables.
     #[cfg(unix)]
@@ -101,8 +99,6 @@ impl Probe {
             #[cfg(unix)]
             long_level: ctx.long.then(|| ctx.level()),
             #[cfg(unix)]
-            inodes: ctx.long,
-            #[cfg(unix)]
             mode: ctx.long || ctx.classify,
         }
     }
@@ -110,10 +106,8 @@ impl Probe {
 
 /// Long-view attributes, read only for entries up to the display level.
 #[cfg(unix)]
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy)]
 pub struct LongAttrs {
-    /// Whether owner, group and xattrs were read for this entry.
-    pub read: bool,
     pub has_xattrs: bool,
     pub uid: u32,
     pub gid: u32,
@@ -144,7 +138,7 @@ pub struct Columns {
     pub mode: Vec<u32>,
     /// Identities ([`Inode::id`]) of inodes with more than one link, for hard-link deduplication.
     pub multi_linked: Vec<(u32, (u64, u64))>,
-    /// Inode of every entry; only with [`Probe::inodes`].
+    /// Inode of every entry; only in the long view.
     #[cfg(unix)]
     pub inode: Vec<Option<Inode>>,
     /// Symlink targets by entry index, in ascending order for [`Self::link_target`]'s binary
@@ -158,7 +152,8 @@ pub struct Columns {
     pub accessed: Vec<Option<SystemTime>>,
     pub created: Vec<Option<SystemTime>>,
     #[cfg(unix)]
-    pub long: Vec<LongAttrs>,
+    /// Long-view attributes, `None` below the display level; only in the long view.
+    pub long: Vec<Option<LongAttrs>>,
     /// Entries skipped by the walk in walked directories (`--report-ignored`).
     pub ignored: usize,
 }
@@ -262,7 +257,7 @@ impl Sink for Collector {
         }
 
         #[cfg(unix)]
-        if probe.inodes {
+        if probe.long_level.is_some() {
             self.cols.inode.push(inode);
         }
 
@@ -291,17 +286,11 @@ impl Sink for Collector {
             }
 
             if let Some(level) = probe.long_level {
-                let attrs = if record.depth <= level {
-                    LongAttrs {
-                        read: true,
-                        has_xattrs: record.has_xattrs(),
-                        uid: stat.uid,
-                        gid: stat.gid,
-                    }
-                } else {
-                    LongAttrs::default()
-                };
-                cols.long.push(attrs);
+                cols.long.push((record.depth <= level).then(|| LongAttrs {
+                    has_xattrs: record.has_xattrs(),
+                    uid: stat.uid,
+                    gid: stat.gid,
+                }));
             }
         }
 
@@ -729,11 +718,12 @@ mod test {
             created: (0..len).map(|k| Some(stamp(id, k, 2))).collect(),
             #[cfg(unix)]
             long: (0..len)
-                .map(|k| super::LongAttrs {
-                    read: k % 2 == 0,
-                    has_xattrs: k % 3 == 0,
-                    uid: u32::try_from(tag(id, k)).unwrap(),
-                    gid: u32::try_from(k).unwrap(),
+                .map(|k| {
+                    (k % 2 == 0).then_some(super::LongAttrs {
+                        has_xattrs: k % 3 == 0,
+                        uid: u32::try_from(tag(id, k)).unwrap(),
+                        gid: u32::try_from(k).unwrap(),
+                    })
                 })
                 .collect(),
             ignored: id + 1,
@@ -820,16 +810,15 @@ mod test {
                     #[cfg(unix)]
                     {
                         assert_eq!(merged.mode[at], u32::try_from(tag(id, k)).unwrap());
-                        let long = merged.long[at];
-                        assert_eq!(
-                            (long.read, long.has_xattrs, long.uid, long.gid),
+                        let long = merged.long[at].map(|l| (l.has_xattrs, l.uid, l.gid));
+                        let expected = (k % 2 == 0).then(|| {
                             (
-                                k % 2 == 0,
                                 k % 3 == 0,
                                 u32::try_from(tag(id, k)).unwrap(),
-                                u32::try_from(k).unwrap()
+                                u32::try_from(k).unwrap(),
                             )
-                        );
+                        });
+                        assert_eq!(long, expected);
                         assert_eq!(merged.inode[at].map(Inode::id), Some((2, tag(id, k))));
                     }
                     assert_eq!(merged.modified[at], Some(stamp(id, k, 0)));
