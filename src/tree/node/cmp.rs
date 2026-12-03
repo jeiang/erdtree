@@ -10,10 +10,7 @@ use crate::{
     },
     tree::{Tree, id::ix, psort::Key},
 };
-use std::{
-    cmp::Ordering,
-    sync::atomic::{AtomicBool, Ordering as AtomicOrdering},
-};
+use std::cmp::Ordering;
 
 /// Compares two nodes by the sort type and `--dir-order`, without a tie-break.
 type NodeComparator = dyn for<'a, 'b> Fn(Node<'a>, Node<'b>) -> Ordering + Send + Sync;
@@ -50,9 +47,6 @@ pub struct Sorter<'a> {
 
     /// Compares by the sort type and `--dir-order`, built once.
     comparator: Box<NodeComparator>,
-
-    /// Set when a key had to clamp its value, so that unequal nodes may share a key.
-    clamped: AtomicBool,
 }
 
 impl<'a> Sorter<'a> {
@@ -67,7 +61,6 @@ impl<'a> Sorter<'a> {
             dir_order,
             ties,
             comparator: comparator(by, direction, dir_order),
-            clamped: AtomicBool::new(false),
         }
     }
 
@@ -97,10 +90,6 @@ impl<'a> Sorter<'a> {
             By::Modified => time_stamping::key(time_stamping::modified(node)),
         };
 
-        if !exact {
-            self.clamped.store(true, AtomicOrdering::Relaxed);
-        }
-
         let primary = if ascending { value } else { MAX63 - value };
 
         // A clamped value ties with every value clamped to the same number, so its key leaves
@@ -117,15 +106,7 @@ impl<'a> Sorter<'a> {
     pub fn cmp(&self, a: u32, b: u32) -> Ordering {
         let (node_a, node_b) = (self.node(a), self.node(b));
 
-        // Equal keys of a size or time sort hold the same directory class and value unless a
-        // key was clamped, so the comparator would find them equal.
-        let exact = !matches!(self.by, By::Name | By::NameCi)
-            && !self.clamped.load(AtomicOrdering::Relaxed);
-        let by_sort = if exact {
-            Ordering::Equal
-        } else {
-            (self.comparator)(node_a, node_b)
-        };
+        let by_sort = (self.comparator)(node_a, node_b);
 
         match self.ties {
             Ties::Name => by_sort.then_with(|| node_a.file_name().cmp(node_b.file_name())),
@@ -490,12 +471,6 @@ mod test {
                                 );
                             }
                         }
-
-                        let clamped = !sort.is_name() && extremes;
-                        assert_eq!(
-                            sorter.clamped.load(std::sync::atomic::Ordering::Relaxed),
-                            clamped
-                        );
                     }
                 }
             }
