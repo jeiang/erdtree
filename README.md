@@ -92,7 +92,7 @@ Options:
           [default: auto]
 
   -d, --disk-usage <DISK_USAGE>
-          Print physical or logical file size
+          Which metric sizes are shown in
 
           Possible values:
           - logical:  How many bytes does a file contain
@@ -264,7 +264,7 @@ Options:
           Omit the directory and file count summary from output
 
       --report-ignored
-          Add the number of entries skipped by hidden, gitignore, '--exclude' and '--no-git' rules to the summary; an ignored directory counts once. Reads each walked directory again
+          Add the number of entries skipped by hidden, gitignore, '--exclude' and '--no-git' rules to the summary; an ignored directory counts once
 
       --summarize
           Print only one line per root with its total disk usage, like 'du -s'; overrides '--level'
@@ -389,7 +389,7 @@ $ erd --disk-usage block --icons --layout flat --no-ignore --no-git --hidden --l
 As far as the arguments go there are only three rules you need to be aware of:
 1. `.erdtree.toml` only accepts long-named arguments without the preceding "--".
 2. Types are enforced, so numbers are expected to be numbers, booleans are expected to be booleans, strings are expected to be strings, and so on and so forth.
-3. `snake_case` and `kebap-case` works.
+3. `snake_case` and `kebab-case` both work.
 
 **If you have a config that you would like to ignore without deleting you can use `--no-config`.**
 
@@ -457,7 +457,7 @@ Additionally, various other disk usage metrics may be used instead of physical b
 
 ```
 -d, --disk-usage <DISK_USAGE>
-      Print physical or logical file size
+      Which metric sizes are shown in
       
       [default: physical]
 
@@ -488,7 +488,7 @@ Logical size just reports the total number of bytes in a file.
 
 #### Matching `du` output
 
-If you want the same exact disk usage reporting as `du`, you can do the following:
+`--disk-usage block` counts 512-byte blocks, as `du` does on macOS and the BSDs and as `du -B 512` does with GNU coreutils (whose default block is 1024 bytes). To report the same blocks as `du`:
 
 ```
 $ erd --layout flat --disk-usage block --no-ignore --hidden
@@ -513,7 +513,7 @@ $ erd --disk-usage block --no-ignore --hidden --summarize
 #### Word and line count
 
 When opting to report disk usage in either word and line count, unlike `wc`, `erdtree` will make no attempt to count the amount of words or lines for files that cannot
-be encoded as a UTF-8 string such as a JPEG file. For cases such as these the line or total word-count will just appear as empty.
+be encoded as a UTF-8 string such as a JPEG file. For cases such as these the line or word count shows `-`.
 
 Additionally, the word and line-count of directories are the summation of all of the line/word-counts of its descendents.
 
@@ -716,7 +716,7 @@ This will not affect total disk usage.
 
 ### Long view
 
-Currently only available on Unix-like platforms. Support for Windows is planned.
+Only available on Unix-like platforms.
 
 `erdtree` supports an `ls -l` like long-view:
 
