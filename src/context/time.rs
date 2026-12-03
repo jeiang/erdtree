@@ -3,8 +3,7 @@ use clap::ValueEnum;
 /// Different types of timestamps available in long-view.
 #[derive(Copy, Clone, Debug, ValueEnum, PartialEq, Eq, PartialOrd, Ord, Default)]
 pub enum Stamp {
-    /// Time created (alias: ctime)
-    #[value(alias("ctime"))]
+    /// Time created
     Create,
 
     /// Time last accessed (alias: atime)

@@ -137,7 +137,7 @@ Options:
           Which kind of timestamp to use; modified by default
 
           Possible values:
-          - create: Time created (alias: ctime)
+          - create: Time created
           - access: Time last accessed (alias: atime)
           - mod:    Time last modified (alias: mtime)
 
@@ -740,7 +740,7 @@ Currently only available on Unix-like platforms. Support for Windows is planned.
       Which kind of timestamp to use; modified by default
 
       Possible values:
-      - create: Time created (alias: ctime)
+      - create: Time created
       - access: Time last accessed (alias: atime)
       - mod:    Time last modified (alias: mtime)
 

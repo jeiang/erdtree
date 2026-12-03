@@ -22,6 +22,7 @@ This project adheres to [Semantic Versioning](http://semver.org/).
 - `--color force` now colors even when `NO_COLOR` is set, as <https://no-color.org> asks of command-line arguments and configuration; before, a non-empty `NO_COLOR` turned color off in every mode. `NO_COLOR` still turns off the default `--color auto`.
 
 ### Removed
+- The `ctime` alias of `--time create` and the `ctime`/`rctime` aliases of `--sort create`/`rcreate`: `ctime` conventionally means the change time, but these read the creation (birth) time.
 - The legacy `.erdtreerc` config file (deprecated since 3.x) and `$ERDTREE_CONFIG_PATH` are no longer read; an existing `.erdtreerc` is silently ignored. Move its options to `.erdtree.toml`.
 
 ### Bug Fixes
