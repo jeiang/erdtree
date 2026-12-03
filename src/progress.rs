@@ -1,10 +1,9 @@
-use crate::{context::Context, sync::unpoisoned};
+use crate::context::Context;
 use std::{
     io::{self, Write},
-    process,
     sync::{
-        Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{self, RecvTimeoutError, SyncSender},
     },
     thread::{self, JoinHandle},
@@ -26,16 +25,27 @@ const CLEAR_AND_SHOW: &[u8] = b"\x1b[2K\x1b8\x1b[?25h";
 /// Exit status after an interrupt: 128 + `SIGINT`, as a shell reports it.
 const INTERRUPTED: i32 = 130;
 
+/// Whether the terminal shows the indicator and the hidden cursor, so that the interrupt handler
+/// must restore it. A signal handler can only read an atomic.
+static DRAWN: AtomicBool = AtomicBool::new(false);
+
+/// What the indicator has done to the terminal.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Terminal {
+    /// Nothing written and no interrupt handler: the walk has not outlasted one [`REFRESH`].
+    Untouched,
+    /// The handler is installed, the cursor position saved and the cursor hidden.
+    Drawn,
+    /// The line is cleared and the cursor shown again; nothing is drawn any more.
+    Restored,
+}
+
 /// Responsible for displying the progress indicator. This struct will be owned by a separate
 /// thread that is responsible for displaying the progress text whereas the [`IndicatorHandle`]
 /// is how the outside world will interact with it.
 pub struct Indicator {
     count: u64,
-    /// Whether the cursor is hidden and the indicator line drawn, so that the terminal has to be
-    /// restored. Nothing is written to the terminal before the walk has been running for one
-    /// [`REFRESH`] tick. The interrupt handler shares it: whoever holds the lock owns the
-    /// terminal, so the handler can restore it and exit without racing a redraw.
-    hidden: Arc<Mutex<bool>>,
+    terminal: Terminal,
 }
 
 /// How the outside world stops the [`Indicator`] thread and feeds it the number of entries
@@ -56,7 +66,7 @@ pub enum Error {
     Io(#[from] io::Error),
 
     #[error("Failed to set interrupt handler: {0}")]
-    Interrupt(#[from] ctrlc::Error),
+    Interrupt(io::Error),
 
     #[error("The progress indicator thread panicked")]
     Panicked,
@@ -122,7 +132,7 @@ impl Indicator {
         let thread = thread::spawn(move || {
             let mut indicator = Self {
                 count: 0,
-                hidden: Arc::new(Mutex::new(false)),
+                terminal: Terminal::Untouched,
             };
 
             // The handle sends before it drops the sender, so a disconnect is only a fallback.
@@ -143,23 +153,23 @@ impl Indicator {
         }
     }
 
-    /// Draws `count`. The first draw registers the interrupt handler, then saves the cursor
-    /// position and hides the cursor. The handler comes first so that an interrupt can never
-    /// leave the cursor hidden. A `SIGINT` before this point meets the default handler, and the
-    /// terminal is untouched.
-    // The lock is held across the write so that the interrupt handler never meets a half-drawn
-    // line.
-    #[allow(clippy::significant_drop_tightening)]
+    /// Draws `count`. The first draw installs the interrupt handler, then saves the cursor
+    /// position and hides the cursor. A `SIGINT` before that meets the default handler, and the
+    /// terminal is untouched; one during the first write of the escapes may leave the cursor
+    /// hidden.
     fn index(&mut self, count: u64) -> Result<(), Error> {
-        let mut hidden = unpoisoned(self.hidden.lock());
+        if self.terminal == Terminal::Restored {
+            return Ok(());
+        }
+
         let mut stdout = io::stdout().lock();
 
-        if !*hidden {
-            let shared = Arc::clone(&self.hidden);
-            ctrlc::set_handler(move || interrupt(&shared))?;
-
-            *hidden = true;
+        if self.terminal == Terminal::Untouched {
+            interrupt::install().map_err(Error::Interrupt)?;
             stdout.write_all(SAVE_AND_HIDE)?;
+            stdout.flush()?;
+            self.terminal = Terminal::Drawn;
+            DRAWN.store(true, Ordering::Release);
         }
 
         self.count = count;
@@ -169,35 +179,90 @@ impl Indicator {
         Ok(())
     }
 
-    /// Clears the indicator and shows the cursor again, unless nothing was ever drawn.
-    // The lock is held until the terminal is restored; released earlier, an interrupt in between
-    // would exit with the cursor hidden.
-    #[allow(clippy::significant_drop_tightening)]
-    fn finish(&self) -> Result<(), Error> {
-        let mut hidden = unpoisoned(self.hidden.lock());
-        if *hidden {
-            *hidden = false;
+    /// Clears the indicator and shows the cursor again, unless nothing was ever drawn. The
+    /// handler may restore the terminal a second time meanwhile, which changes nothing.
+    fn finish(&mut self) -> Result<(), Error> {
+        if self.terminal == Terminal::Drawn {
+            self.terminal = Terminal::Restored;
             restore(&mut io::stdout().lock())?;
+            DRAWN.store(false, Ordering::Release);
         }
         Ok(())
     }
-}
-
-/// The interrupt handler: restores the terminal if the indicator is drawn, then exits. Holding the
-/// lock until the exit keeps the indicator from drawing again. Once the indicator has finished,
-/// `main` may hold the stdout lock while it renders, but then the terminal needs no restoring and
-/// stdout is not touched here (the exit itself only tries the lock).
-#[allow(clippy::significant_drop_tightening)]
-fn interrupt(hidden: &Mutex<bool>) {
-    let hidden = unpoisoned(hidden.lock());
-    if *hidden {
-        let _ = restore(&mut io::stdout().lock());
-    }
-    process::exit(INTERRUPTED);
 }
 
 /// Clears the indicator line and shows the cursor at the position saved before the first draw.
 fn restore(stdout: &mut impl Write) -> io::Result<()> {
     stdout.write_all(CLEAR_AND_SHOW)?;
     stdout.flush()
+}
+
+/// The handler of `SIGINT` (Ctrl-C): restores the terminal if the indicator is drawn, then exits
+/// with [`INTERRUPTED`].
+#[cfg(unix)]
+mod interrupt {
+    use super::{CLEAR_AND_SHOW, DRAWN, INTERRUPTED};
+    use std::{io, sync::atomic::Ordering};
+
+    /// Runs in signal context, so it only reads an atomic and calls `write` and `_exit`, which
+    /// are async-signal-safe.
+    extern "C" fn handle(_signal: libc::c_int) {
+        if DRAWN.load(Ordering::Acquire) {
+            // SAFETY: the buffer is a static byte string of the given length.
+            let _ = unsafe {
+                libc::write(
+                    libc::STDOUT_FILENO,
+                    CLEAR_AND_SHOW.as_ptr().cast(),
+                    CLEAR_AND_SHOW.len(),
+                )
+            };
+        }
+        // SAFETY: `_exit` ends the process without running anything else.
+        unsafe { libc::_exit(INTERRUPTED) }
+    }
+
+    pub fn install() -> io::Result<()> {
+        // SAFETY: `action` is fully initialized before `sigaction` reads it, and `handle` has
+        // the signature of a plain signal handler.
+        unsafe {
+            let mut action: libc::sigaction = std::mem::zeroed();
+            action.sa_sigaction = handle as extern "C" fn(libc::c_int) as libc::sighandler_t;
+            libc::sigemptyset(&raw mut action.sa_mask);
+            action.sa_flags = libc::SA_RESTART;
+            if libc::sigaction(libc::SIGINT, &raw const action, std::ptr::null_mut()) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The handler of Ctrl-C and Ctrl-Break: restores the terminal if the indicator is drawn, then
+/// exits with [`INTERRUPTED`]. Windows runs it on a thread of its own.
+#[cfg(windows)]
+mod interrupt {
+    use super::{DRAWN, INTERRUPTED, restore};
+    use std::{io, sync::atomic::Ordering};
+    use windows_sys::{
+        Win32::System::Console::{CTRL_BREAK_EVENT, CTRL_C_EVENT, SetConsoleCtrlHandler},
+        core::BOOL,
+    };
+
+    unsafe extern "system" fn handle(event: u32) -> BOOL {
+        if event != CTRL_C_EVENT && event != CTRL_BREAK_EVENT {
+            return 0;
+        }
+        if DRAWN.load(Ordering::Acquire) {
+            let _ = restore(&mut io::stdout().lock());
+        }
+        std::process::exit(INTERRUPTED)
+    }
+
+    pub fn install() -> io::Result<()> {
+        // SAFETY: `handle` has the signature of a handler routine and lives for the process.
+        if unsafe { SetConsoleCtrlHandler(Some(handle), 1) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
 }

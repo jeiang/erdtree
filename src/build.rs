@@ -1,8 +1,7 @@
 //! Link options of the `erd` binary, and the `fd_walk` cfg.
 
-/// On macOS, drops the dylibs the binary uses no symbol of: `libc` always links `libiconv`, and
-/// `ctrlc` reaches `objc2`, which links Foundation and `libobjc`. dyld loads every linked
-/// library at startup, which costs about as much as the rest of a small run.
+/// On macOS, drops the dylibs the binary uses no symbol of: `libc` always links `libiconv`. dyld
+/// loads every linked library at startup, which costs about as much as the rest of a small run.
 ///
 /// Sets `cfg(fd_walk)` on Linux and macOS, where the walk works relative to directory file
 /// descriptors (`src/fs/at/`); elsewhere it uses `std::fs`.
