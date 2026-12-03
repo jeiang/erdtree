@@ -519,6 +519,25 @@ enum Kept {
     },
 }
 
+impl Kept {
+    /// Whether the entry is recorded already: every kept entry but a directory whose own job
+    /// stores it.
+    const fn recorded(&self) -> bool {
+        match self {
+            Self::Leaf
+            | Self::Dir {
+                me: Me::Pushed { .. },
+                ..
+            } => true,
+            #[cfg(fd_walk)]
+            Self::Dir {
+                me: Me::Deferred(_),
+                ..
+            } => false,
+        }
+    }
+}
+
 /// What a task did with the entries it visited: the progress counter counts the recorded ones,
 /// and `--report-ignored` the rest of the listed ones.
 #[derive(Clone, Copy, Default)]
@@ -947,22 +966,7 @@ where
 
             let kept = self.visit(dir, i, path, may_descend);
 
-            // Every kept entry is recorded but a directory whose own job stores it.
-            let recorded = match kept {
-                None => false,
-                Some(
-                    Kept::Leaf
-                    | Kept::Dir {
-                        me: Me::Pushed { .. },
-                        ..
-                    },
-                ) => true,
-                #[cfg(fd_walk)]
-                Some(Kept::Dir {
-                    me: Me::Deferred(_),
-                    ..
-                }) => false,
-            };
+            let recorded = kept.as_ref().is_some_and(Kept::recorded);
             sample.add(dir.listing.kind(i), recorded);
 
             let Some(Kept::Dir { me, follow }) = kept else {
