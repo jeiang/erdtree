@@ -362,7 +362,7 @@ impl Tree {
     }
 
     /// Order of the paths of nodes `a` and `b`, as [`Path::cmp`](std::path::Path::cmp) orders
-    /// [`Self::path_of`]: component by component, a directory before what it contains. Both
+    /// them: component by component, a directory before what it contains. Both
     /// paths start with the root's, so this compares the names below their closest common
     /// ancestor, without building either path.
     fn path_cmp(&self, a: u32, b: u32) -> Ordering {
