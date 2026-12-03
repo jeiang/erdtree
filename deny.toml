@@ -16,10 +16,6 @@ targets = [
 [advisories]
 unmaintained = "workspace"
 yanked = "deny"
-ignore = [
-  # chrono is unmaintained; the long view drops it for tz-rs and its own date fields.
-  { id = "RUSTSEC-2026-0543", reason = "being removed" },
-]
 
 [bans]
 multiple-versions = "warn"

@@ -1,15 +1,10 @@
-//! Timestamps of the long view without chrono's per-row time zone conversion.
+//! Timestamps of the long view, written field by field with the UTC offsets of the local time
+//! zone remembered by hour.
 
-use crate::bytes::push_pair;
+use crate::bytes::{push_pair, push_u64};
 use crate::context::time::Format;
-use chrono::{DateTime, Datelike, NaiveDateTime, Timelike};
-#[cfg(not(target_os = "macos"))]
-use chrono::{Local, Offset, TimeZone};
 use std::time::{SystemTime, UNIX_EPOCH};
-
-/// Timestamps from 2100 on, and before 1970, take chrono's route: the fields below assume
-/// four-digit years.
-const FAST_LIMIT: i64 = 4_102_444_800;
+use tz::UtcDateTime;
 
 /// Length of the spans over which one UTC offset is reused.
 const WINDOW: i64 = 3600;
@@ -25,35 +20,13 @@ struct Slot {
 
     /// The offset in seconds, `None` if it changes within the span.
     offset: Option<i32>,
-    used: bool,
-}
-
-/// The UTC offset of the local time zone at `secs`, as chrono finds it.
-#[cfg(not(target_os = "macos"))]
-pub fn local_offset(secs: i64) -> i32 {
-    DateTime::from_timestamp(secs, 0).map_or(0, |utc| {
-        Local
-            .offset_from_utc_datetime(&utc.naive_utc())
-            .fix()
-            .local_minus_utc()
-    })
-}
-
-/// The UTC offset of the local time zone at `secs`, as chrono's `Local` finds it, without
-/// linking CoreFoundation.
-#[cfg(target_os = "macos")]
-pub fn local_offset(secs: i64) -> i32 {
-    if DateTime::from_timestamp(secs, 0).is_none() {
-        return 0;
-    }
-    super::zone::local_offset(secs)
 }
 
 /// Remembers local UTC offsets by hour. An hour whose first and last second have the same
 /// offset has that offset throughout, since no zone changes its offset twice within an hour;
 /// an hour with a transition is looked up every time.
 pub struct Clock {
-    slots: Vec<Slot>,
+    slots: Vec<Option<Slot>>,
 
     /// The second and format of the last text, which is `text`: files written together share a
     /// second, and neighbors in a listing often are.
@@ -64,14 +37,7 @@ pub struct Clock {
 impl Default for Clock {
     fn default() -> Self {
         Self {
-            slots: vec![
-                Slot {
-                    window: 0,
-                    offset: None,
-                    used: false
-                };
-                SLOTS
-            ],
+            slots: vec![None; SLOTS],
             last: None,
             text: Vec::new(),
         }
@@ -83,23 +49,24 @@ impl Clock {
         let window = secs.div_euclid(WINDOW);
         let slot = &mut self.slots[usize::try_from(window & SLOT_MASK).unwrap_or_default()];
 
-        if !slot.used || slot.window != window {
-            let start = window * WINDOW;
-            let (first, last) = (lookup(start), lookup(start + WINDOW - 1));
-            *slot = Slot {
-                window,
-                offset: (first == last).then_some(first),
-                used: true,
-            };
-        }
+        let offset = match *slot {
+            Some(slot) if slot.window == window => slot.offset,
+            _ => {
+                let start = window * WINDOW;
+                let (first, last) = (lookup(start), lookup(start + WINDOW - 1));
+                let offset = (first == last).then_some(first);
+                *slot = Some(Slot { window, offset });
+                offset
+            },
+        };
 
-        slot.offset.unwrap_or_else(|| lookup(secs))
+        offset.unwrap_or_else(|| lookup(secs))
     }
 
-    /// Appends `time` in `format` as chrono shows it in the local time zone, unless `format` or
-    /// `time` is beyond the fast route, in which case it appends nothing and returns `false`.
+    /// Appends `time` in `format` in the local time zone. Returns `false`, appending nothing,
+    /// for a time beyond the years an `i32` holds.
     pub fn write(&mut self, out: &mut Vec<u8>, time: SystemTime, format: Format) -> bool {
-        self.write_with(out, time, format, local_offset)
+        self.write_with(out, time, format, super::zone::local_offset)
     }
 
     /// [`Self::write`] with the offsets found by `lookup`.
@@ -110,15 +77,15 @@ impl Clock {
         format: Format,
         lookup: impl Fn(i64) -> i32,
     ) -> bool {
-        let Ok(since_epoch) = time.duration_since(UNIX_EPOCH) else {
+        let secs = match time.duration_since(UNIX_EPOCH) {
+            Ok(after) => i64::try_from(after.as_secs()),
+            // Whole seconds, rounded down, as for times after the epoch.
+            Err(before) => i64::try_from(before.duration().as_nanos().div_ceil(1_000_000_000))
+                .map(|secs| -secs),
+        };
+        let Ok(secs) = secs else {
             return false;
         };
-        let Ok(secs) = i64::try_from(since_epoch.as_secs()) else {
-            return false;
-        };
-        if secs >= FAST_LIMIT {
-            return false;
-        }
 
         if self.last == Some((secs, format)) {
             out.extend_from_slice(&self.text);
@@ -126,108 +93,155 @@ impl Clock {
         }
 
         let offset = self.offset(secs, lookup);
-        let local = DateTime::from_timestamp(secs + i64::from(offset), 0).map(|t| t.naive_utc());
-        self.text.clear();
-        let done = local.is_some_and(|local| write_fields(&mut self.text, &local, offset, format));
-        self.last = done.then_some((secs, format));
+        let Some(local) = secs
+            .checked_add(i64::from(offset))
+            .and_then(|local| UtcDateTime::from_timespec(local, 0).ok())
+        else {
+            return false;
+        };
 
-        if done {
-            out.extend_from_slice(&self.text);
-        }
-        done
+        self.text.clear();
+        write_fields(&mut self.text, &local, offset, format);
+        self.last = Some((secs, format));
+        out.extend_from_slice(&self.text);
+        true
     }
 }
 
-/// Appends the fields of `local`, which is `offset` seconds east of UTC, as
-/// [`Format::pattern`] gives them (`%Z` of `iso-strict` shows as `+HH:MM`); returns `false`,
-/// writing nothing, for an offset with seconds.
-fn write_fields(out: &mut Vec<u8>, local: &NaiveDateTime, offset: i32, format: Format) -> bool {
+/// Appends the fields of `local`, which is `offset` seconds east of UTC, in `format`:
+/// `DD Mon HH:MM YY`, `YYYY-MM-DD HH:MM:SS`, `YYYY-MM-DD` or
+/// `YYYY-MM-DDTHH:MM:SS+HH:MM` (`+HH:MM:SS` for an offset with seconds).
+fn write_fields(out: &mut Vec<u8>, local: &UtcDateTime, offset: i32, format: Format) {
     const MONTHS: [&[u8; 3]; 12] = [
         b"Jan", b"Feb", b"Mar", b"Apr", b"May", b"Jun", b"Jul", b"Aug", b"Sep", b"Oct", b"Nov",
         b"Dec",
     ];
 
-    // chrono prints an offset with seconds as `+HH:MM:SS`.
-    if matches!(format, Format::IsoStrict) && offset % 60 != 0 {
-        return false;
-    }
+    let time = |out: &mut Vec<u8>, seconds: bool| {
+        push_pair(out, u32::from(local.hour()));
+        out.push(b':');
+        push_pair(out, u32::from(local.minute()));
+        if seconds {
+            out.push(b':');
+            push_pair(out, u32::from(local.second()));
+        }
+    };
 
     let date = |out: &mut Vec<u8>| {
-        let year = local.year().unsigned_abs();
-        push_pair(out, year / 100);
-        push_pair(out, year % 100);
+        push_year(out, local.year());
         out.push(b'-');
-        push_pair(out, local.month());
+        push_pair(out, u32::from(local.month()));
         out.push(b'-');
-        push_pair(out, local.day());
+        push_pair(out, u32::from(local.month_day()));
     };
 
     match format {
         Format::Default => {
-            push_pair(out, local.day());
+            push_pair(out, u32::from(local.month_day()));
             out.push(b' ');
-            out.extend_from_slice(MONTHS[local.month0() as usize]);
+            out.extend_from_slice(MONTHS[usize::from(local.month() - 1)]);
             out.push(b' ');
-            push_pair(out, local.hour());
-            out.push(b':');
-            push_pair(out, local.minute());
+            time(out, false);
             out.push(b' ');
-            push_pair(out, local.year().unsigned_abs() % 100);
+            push_pair(out, local.year().rem_euclid(100).unsigned_abs());
         },
         Format::Iso => {
             date(out);
             out.push(b' ');
-            push_pair(out, local.hour());
-            out.push(b':');
-            push_pair(out, local.minute());
-            out.push(b':');
-            push_pair(out, local.second());
+            time(out, true);
         },
         Format::Short => date(out),
         Format::IsoStrict => {
             date(out);
             out.push(b'T');
-            push_pair(out, local.hour());
-            out.push(b':');
-            push_pair(out, local.minute());
-            out.push(b':');
-            push_pair(out, local.second());
+            time(out, true);
             out.push(if offset < 0 { b'-' } else { b'+' });
-            let minutes = offset.unsigned_abs() / 60;
-            push_pair(out, minutes / 60);
+            let abs = offset.unsigned_abs();
+            push_pair(out, abs / 3600);
             out.push(b':');
-            push_pair(out, minutes % 60);
+            push_pair(out, abs / 60 % 60);
+            if !abs.is_multiple_of(60) {
+                out.push(b':');
+                push_pair(out, abs % 60);
+            }
         },
     }
+}
 
-    true
+/// Appends `year` with four digits, and a sign outside the years 0 to 9999, as ISO 8601
+/// writes expanded years.
+fn push_year(out: &mut Vec<u8>, year: i32) {
+    let abs = year.unsigned_abs();
+    if year < 0 {
+        out.push(b'-');
+    } else if abs > 9999 {
+        out.push(b'+');
+    }
+    if abs > 9999 {
+        push_u64(out, u64::from(abs));
+    } else {
+        push_pair(out, abs / 100);
+        push_pair(out, abs % 100);
+    }
 }
 
 #[cfg(test)]
 mod test {
     use super::*;
-    use chrono::{FixedOffset, NaiveDate, NaiveTime};
     use std::time::Duration;
 
-    const FORMATS: [Format; 4] = [
-        Format::Default,
-        Format::Iso,
-        Format::Short,
-        Format::IsoStrict,
-    ];
-
-    /// A zone with two changes a year, at half past midnight UTC, so that an hour contains each.
-    fn zone(secs: i64) -> i32 {
-        let day = (secs - 1800).div_euclid(86_400) % 365;
-        if (80..300).contains(&day) {
-            7200
+    fn at(secs: i64) -> SystemTime {
+        if secs >= 0 {
+            UNIX_EPOCH + Duration::from_secs(secs.unsigned_abs())
         } else {
-            -18_000
+            UNIX_EPOCH - Duration::from_secs(secs.unsigned_abs())
         }
     }
 
+    fn shown(secs: i64, offset: i32, format: Format) -> String {
+        let mut out = vec![];
+        assert!(Clock::default().write_with(&mut out, at(secs), format, |_| offset));
+        String::from_utf8(out).unwrap()
+    }
+
     #[test]
-    fn fields_match_chrono() {
+    fn formats() {
+        // 2024-12-30 12:00:05 UTC: the calendar year, not the ISO week year (2025).
+        let secs = 1_735_560_005;
+        assert_eq!(shown(secs, 0, Format::Default), "30 Dec 12:00 24");
+        assert_eq!(shown(secs, 0, Format::Iso), "2024-12-30 12:00:05");
+        assert_eq!(shown(secs, 0, Format::Short), "2024-12-30");
+        assert_eq!(
+            shown(secs, 0, Format::IsoStrict),
+            "2024-12-30T12:00:05+00:00"
+        );
+        assert_eq!(
+            shown(secs, 19_800, Format::IsoStrict),
+            "2024-12-30T17:30:05+05:30"
+        );
+        assert_eq!(shown(secs, -43_200, Format::Default), "30 Dec 00:00 24");
+        assert_eq!(
+            shown(secs, -17_762, Format::IsoStrict),
+            "2024-12-30T07:04:03-04:56:02"
+        );
+    }
+
+    #[test]
+    fn times_outside_1970_to_2100() {
+        assert_eq!(shown(-1, 0, Format::Iso), "1969-12-31 23:59:59");
+        assert_eq!(shown(-2_208_988_800, 0, Format::Default), "01 Jan 00:00 00");
+        assert_eq!(shown(4_102_444_800, 0, Format::Short), "2100-01-01");
+        assert_eq!(shown(-62_167_219_201, 0, Format::Short), "-0001-12-31");
+        assert_eq!(shown(253_402_300_800, 0, Format::Short), "+10000-01-01");
+        assert_eq!(
+            shown(-62_198_755_200, 0, Format::Default),
+            "01 Jan 00:00 99"
+        );
+    }
+
+    /// The fields of `UtcDateTime` in every format, over random times and the edges of years.
+    #[test]
+    fn fields_follow_the_date() {
         let mut state = 0x9E37_79B9_7F4A_7C15_u64;
         let mut next = move || {
             state ^= state << 13;
@@ -237,84 +251,63 @@ mod test {
         };
         let mut clock = Clock::default();
 
-        // Also the edges of years.
-        let mut secs: Vec<i64> = [0, 1, 86_399, 86_400, 1_735_689_600, 4_102_444_799]
-            .into_iter()
-            .collect();
-        for year in 1971..2100 {
-            let jan1 = NaiveDate::from_ymd_opt(year, 1, 1)
+        let mut secs: Vec<i64> = vec![0, 1, 86_399, 86_400];
+        for year in 1900..2200 {
+            let jan1 = UtcDateTime::new(year, 1, 1, 0, 0, 0, 0)
                 .unwrap()
-                .and_time(NaiveTime::MIN)
-                .and_utc()
-                .timestamp();
-            secs.extend([jan1 - 90_000, jan1 - 1, jan1, jan1 + 90_000]);
+                .unix_time();
+            secs.extend([jan1 - 1, jan1]);
         }
-        secs.extend((0..100_000).map(|_| i64::try_from(next() % 4_102_444_800).unwrap()));
+        secs.extend(
+            (0..50_000).map(|_| i64::try_from(next() % 8_000_000_000).unwrap() - 3_000_000_000),
+        );
 
         for s in secs {
-            let time = UNIX_EPOCH + Duration::from_secs(s.unsigned_abs());
-            let offset = zone(s);
-            let expected = DateTime::from_timestamp(s, 0)
-                .unwrap()
-                .with_timezone(&FixedOffset::east_opt(offset).unwrap());
-
-            for format in FORMATS {
+            let t = UtcDateTime::from_timespec(s, 0).unwrap();
+            let (y, mo, d, h, mi, se) = (
+                t.year(),
+                t.month(),
+                t.month_day(),
+                t.hour(),
+                t.minute(),
+                t.second(),
+            );
+            let mon = [
+                "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+            ][usize::from(mo - 1)];
+            for (format, expected) in [
+                (
+                    Format::Default,
+                    format!("{d:02} {mon} {h:02}:{mi:02} {:02}", y.rem_euclid(100)),
+                ),
+                (
+                    Format::Iso,
+                    format!("{y:04}-{mo:02}-{d:02} {h:02}:{mi:02}:{se:02}"),
+                ),
+                (Format::Short, format!("{y:04}-{mo:02}-{d:02}")),
+                (
+                    Format::IsoStrict,
+                    format!("{y:04}-{mo:02}-{d:02}T{h:02}:{mi:02}:{se:02}+00:00"),
+                ),
+            ] {
                 let mut out = vec![];
-                assert!(clock.write_with(&mut out, time, format, zone));
-                assert_eq!(
-                    String::from_utf8(out).unwrap(),
-                    expected.format(format.pattern()).to_string(),
-                    "{s} {format:?}"
-                );
+                assert!(clock.write_with(&mut out, at(s), format, |_| 0));
+                assert_eq!(String::from_utf8(out).unwrap(), expected, "{s} {format:?}");
             }
         }
     }
 
-    /// Offsets of any whole number of minutes match chrono; an offset with seconds (a zone's
-    /// local mean time) is left to chrono.
+    /// An hour with a change of offset looks up each second; the others reuse the hour's offset.
     #[test]
-    fn iso_strict_offsets_match_chrono() {
+    fn offsets_change_within_an_hour() {
+        let change = 1_710_054_000;
+        let zone = |s: i64| if s < change { -18_000 } else { -14_400 };
         let mut clock = Clock::default();
-
-        for (n, offset) in [
-            0, 3600, -3600, 19_800, -12_600, 20_700, -43_200, 50_400, 1, -17_762,
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let secs = 1_700_000_000 + i64::try_from(n).unwrap() * 86_400;
-            let time = UNIX_EPOCH + Duration::from_secs(secs.unsigned_abs());
-            let expected = DateTime::from_timestamp(secs, 0)
-                .unwrap()
-                .with_timezone(&FixedOffset::east_opt(offset).unwrap())
-                .format(Format::IsoStrict.pattern())
-                .to_string();
+        for s in [change - 1800, change - 1, change, change + 1800] {
             let mut out = vec![];
-            let done = clock.write_with(&mut out, time, Format::IsoStrict, |_| offset);
-
-            if offset % 60 == 0 {
-                assert!(done);
-                assert_eq!(String::from_utf8(out).unwrap(), expected);
-            } else {
-                assert!(!done);
-                assert_eq!(out, Vec::<u8>::new());
-            }
+            assert!(clock.write_with(&mut out, at(s), Format::IsoStrict, zone));
+            let expected = if s < change { "-05:00" } else { "-04:00" };
+            assert!(String::from_utf8(out).unwrap().ends_with(expected), "{s}");
         }
-    }
-
-    #[test]
-    fn out_of_range_takes_the_slow_route() {
-        let mut clock = Clock::default();
-        let mut out = vec![];
-
-        assert!(!clock.write_with(
-            &mut out,
-            UNIX_EPOCH - Duration::from_secs(5),
-            Format::Default,
-            zone
-        ));
-        let far = UNIX_EPOCH + Duration::from_secs(FAST_LIMIT.unsigned_abs());
-        assert!(!clock.write_with(&mut out, far, Format::Iso, zone));
-        assert_eq!(out, Vec::<u8>::new());
     }
 }

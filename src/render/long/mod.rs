@@ -5,15 +5,13 @@ use crate::{
     styles::{self, Colors, PLACEHOLDER},
     tree::{node::Node, widths::Widths},
 };
-use chrono::{DateTime, FixedOffset, Utc};
 use nu_ansi_term::{Color, Style};
 use std::time::SystemTime;
 
-/// Timestamps without chrono's per-row conversion.
+/// Timestamps, field by field.
 mod clock;
 
-/// The local time zone as chrono finds it, without linking CoreFoundation.
-#[cfg(target_os = "macos")]
+/// The local time zone, read once.
 mod zone;
 
 /// Permission cells kept per thread; modes are few, so this is not reached in practice.
@@ -222,25 +220,12 @@ fn push_time(out: &mut Vec<u8>, state: &mut State, time: Option<SystemTime>, for
 
     state.time.clear();
     if !state.clock.write(&mut state.time, time, format) {
-        chrono_format(&mut state.time, time, format);
+        placeholder(out, format.width());
+        return;
     }
 
     push_spaces(out, format.width().saturating_sub(state.time.len()));
     out.extend_from_slice(&state.time);
-}
-
-/// Appends `time` in `format` the way chrono does it.
-fn chrono_format(out: &mut Vec<u8>, time: SystemTime, format: time::Format) {
-    use std::io::Write;
-
-    let utc = DateTime::<Utc>::from(time);
-    let offset = FixedOffset::east_opt(clock::local_offset(utc.timestamp()))
-        .expect("offsets are checked by local_offset");
-    let _ = write!(
-        out,
-        "{}",
-        utc.with_timezone(&offset).format(format.pattern())
-    );
 }
 
 #[cfg(test)]
