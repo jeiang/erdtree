@@ -37,7 +37,6 @@ ignore = "0.4.33"
 lscolors = { version = "0.21.0", default-features = false, features = ["nu-ansi-term"] }
 nu-ansi-term = "0.50.3"
 regex = "1.13.1"
-same-file = "1.0.6"
 terminal_size = "0.4.4"
 thiserror = "2.0.21"
 

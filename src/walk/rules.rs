@@ -445,14 +445,14 @@ impl Rules {
         #[cfg(not(fd_walk))]
         {
             let _ = target;
-            let Ok(child) = same_file::Handle::from_path(path) else {
+            use crate::fs::inode::identity;
+
+            let Some(child) = identity(path) else {
                 // Upstream reports the error, which drops the entry.
                 return true;
             };
 
-            walked.any(|ig| {
-                same_file::Handle::from_path(&ig.dir).map_or(true, |ancestor| ancestor == child)
-            })
+            walked.any(|ig| identity(&ig.dir).is_none_or(|ancestor| ancestor == child))
         }
     }
 }

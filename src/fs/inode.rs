@@ -66,6 +66,31 @@ impl Inode {
     }
 }
 
+/// Device and file number of the file or directory at `path`, following a symlink; `None` when
+/// it cannot be read.
+#[cfg(not(fd_walk))]
+pub fn identity(path: &Path) -> Option<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+
+        let md = std::fs::metadata(path).ok()?;
+        Some((md.dev(), md.ino()))
+    }
+
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
+
+        file_information(path, FILE_FLAG_BACKUP_SEMANTICS).map(|info| {
+            (
+                u64::from(info.dwVolumeSerialNumber),
+                (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
+            )
+        })
+    }
+}
+
 /// `GetFileInformationByHandle` for the file or directory at `path`, opened with `flags`.
 #[cfg(windows)]
 fn file_information(
