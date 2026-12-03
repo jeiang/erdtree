@@ -282,10 +282,9 @@ struct Run<'a, S, F> {
     workers: AtomicUsize,
     /// The sink of each worker, by worker index: those of the first `threads` workers (worker 0
     /// also holds the root), then those of extra workers once the walk grows. Sinks are made in
-    /// index order and never removed, so the slots holding one are a prefix and a sink's index
-    /// is its position in what [`Walker::run`] returns. A running worker holds its sink and puts
-    /// it back when it is done.
-    pool: Vec<Mutex<Option<S>>>,
+    /// index order and never removed, so the slots past [`Slot::Unmade`] are a prefix and a
+    /// sink's index is its position in what [`Walker::run`] returns.
+    pool: Vec<Mutex<Slot<S>>>,
     /// Index of the next of the first `threads` workers to start. Worker 0 starts with the
     /// walk; the others start when work is available for them.
     next: AtomicUsize,
@@ -294,6 +293,27 @@ struct Run<'a, S, F> {
     /// The lister each worker copies: it holds what the workers' listers share, such as the
     /// budget of directory descriptors queued jobs may hold.
     lister: Lister,
+}
+
+/// Where the sink of one worker is.
+enum Slot<S> {
+    /// An extra worker the walk has not grown to.
+    Unmade,
+    /// The worker has not started, or its thread was refused.
+    Ready(S),
+    /// The worker runs and holds the sink.
+    Running,
+    /// The worker is done and put its sink back.
+    Done(S),
+}
+
+impl<S> Slot<S> {
+    fn into_sink(self) -> Option<S> {
+        match self {
+            Self::Ready(sink) | Self::Done(sink) => Some(sink),
+            Self::Unmade | Self::Running => None,
+        }
+    }
 }
 
 /// Runs the worker with index `index` until the walk is done. It takes its sink from
@@ -308,7 +328,8 @@ fn run_worker<'scope, 'env, S, F>(
     F: Fn() -> S + Sync + 'env,
 {
     let slot = &run.pool[index];
-    let Some(sink) = unpoisoned(slot.lock()).take() else {
+    // Only a worker whose sink is ready is started.
+    let Slot::Ready(sink) = mem::replace(&mut *unpoisoned(slot.lock()), Slot::Running) else {
         return;
     };
 
@@ -330,7 +351,7 @@ fn run_worker<'scope, 'env, S, F>(
     };
     worker.run();
     mem::forget(guard);
-    *unpoisoned(slot.lock()) = Some(worker.sink);
+    *unpoisoned(slot.lock()) = Slot::Done(worker.sink);
 }
 
 /// Starts a thread for the worker with index `index`, whose sink is in `run.pool`. A refused
@@ -367,13 +388,20 @@ impl Walker {
         );
 
         // The pool has room for the sinks of extra workers too.
-        let mut pool: Vec<Mutex<Option<S>>> = (0..self.max_threads)
-            .map(|i| Mutex::new((i < threads).then(&make_sink)))
+        let mut pool: Vec<Mutex<Slot<S>>> = (0..self.max_threads)
+            .map(|i| {
+                Mutex::new(if i < threads {
+                    Slot::Ready(make_sink())
+                } else {
+                    Slot::Unmade
+                })
+            })
             .collect();
 
-        let root = unpoisoned(pool[0].get_mut())
-            .as_mut()
-            .and_then(|sink| self.root_job(sink));
+        let root = match unpoisoned(pool[0].get_mut()) {
+            Slot::Ready(sink) => self.root_job(sink),
+            _ => None,
+        };
 
         if let Some((root, root_device)) = root {
             // On Linux and macOS this raises the limit of open files and sets the budget of
@@ -405,7 +433,7 @@ impl Walker {
         }
 
         pool.into_iter()
-            .map_while(|slot| unpoisoned(slot.into_inner()))
+            .map_while(|slot| unpoisoned(slot.into_inner()).into_sink())
             .collect()
     }
 
@@ -610,7 +638,7 @@ where
         // Every sink of the range exists before any worker starts, so a refused thread leaves no
         // gap in the numbering.
         for index in have..want {
-            *unpoisoned(run.pool[index].lock()) = Some((run.make_sink)());
+            *unpoisoned(run.pool[index].lock()) = Slot::Ready((run.make_sink)());
         }
 
         for index in have..want {
