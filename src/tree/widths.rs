@@ -347,7 +347,7 @@ impl Tree {
                     stats.nlink = stats.nlink.max(inode.nlink);
                 }
 
-                if let Some(attrs) = cols.long.get(i).filter(|a| a.read)
+                if let Some(Some(attrs)) = cols.long.get(i)
                     && last_owner != Some((attrs.uid, attrs.gid))
                 {
                     last_owner = Some((attrs.uid, attrs.gid));

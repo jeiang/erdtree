@@ -139,13 +139,13 @@ impl<'a> Node<'a> {
             .cols
             .long
             .get(ix(self.i))
-            .is_some_and(|a| a.has_xattrs)
+            .is_some_and(|a| a.is_some_and(|a| a.has_xattrs))
     }
 
     /// Owner and group names, if both could be resolved (long view, up to the display level).
     #[cfg(unix)]
     pub fn owner_and_group(self) -> Option<(&'a str, &'a str)> {
-        let attrs = self.tree.cols.long.get(ix(self.i)).filter(|a| a.read)?;
+        let attrs = self.tree.cols.long.get(ix(self.i)).copied().flatten()?;
         self.tree.owners.get(attrs.uid, attrs.gid)
     }
 
