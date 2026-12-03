@@ -214,3 +214,28 @@ pub fn time(wanted: bool, secs: i64, nanos: impl TryInto<u32>) -> Option<SystemT
             .checked_add(nanos),
     }
 }
+
+/// Bytes the file at `path` takes on disk, after compression and without the holes of a sparse
+/// file (`GetCompressedFileSizeW`); `None` when it cannot be read.
+#[cfg(windows)]
+pub fn allocated_size(path: &std::path::Path) -> Option<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::{
+        Foundation::{GetLastError, NO_ERROR},
+        Storage::FileSystem::{GetCompressedFileSizeW, INVALID_FILE_SIZE},
+    };
+
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    let mut high = 0_u32;
+
+    // SAFETY: `wide` is NUL-terminated and `high` is a valid place for the high word.
+    let low = unsafe { GetCompressedFileSizeW(wide.as_ptr(), &raw mut high) };
+
+    // `INVALID_FILE_SIZE` is also a valid low word; only the error code tells.
+    // SAFETY: `GetLastError` has no preconditions.
+    if low == INVALID_FILE_SIZE && unsafe { GetLastError() } != NO_ERROR {
+        return None;
+    }
+
+    Some((u64::from(high) << 32) | u64::from(low))
+}

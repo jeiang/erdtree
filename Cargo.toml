@@ -33,7 +33,6 @@ clap_complete = "4.6.11"
 config = { version = "0.15.27", default-features = false, features = ["toml"] }
 ctrlc = "3.5.2"
 dirs = "7.0.0"
-filesize = "0.2.0"
 ignore = "0.4.33"
 
 lscolors = { version = "0.21.0", default-features = false, features = ["nu-ansi-term"] }
