@@ -148,7 +148,7 @@ Options:
           - iso:        Timestamp formatted following the iso8601, with slight differences and the time-zone omitted
           - iso-strict: Timestamp formatted following the exact iso8601 specifications
           - short:      Timestamp only shows date without time in YYYY-MM-DD format
-          - default:    Timestamp is shown in DD MMM HH:MM format
+          - default:    Timestamp is shown in DD MMM HH:MM YY format
 
   -L, --level <NUM>
           Maximum depth to display
@@ -755,7 +755,7 @@ Currently only available on Unix-like platforms. Support for Windows is planned.
       - short:
         Timestamp only shows date without time in YYYY-MM-DD format
       - default:
-        Timestamp is shown in DD MMM HH:MM format
+        Timestamp is shown in DD MMM HH:MM YY format
 ```
 
 By default the columns shown in the order of left to right are:

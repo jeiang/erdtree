@@ -29,7 +29,7 @@ pub enum Format {
     /// Timestamp only shows date without time in YYYY-MM-DD format
     Short,
 
-    /// Timestamp is shown in DD MMM HH:MM format
+    /// Timestamp is shown in DD MMM HH:MM YY format
     #[default]
     Default,
 }
@@ -41,7 +41,7 @@ impl Format {
             Self::Iso => "%Y-%m-%d %H:%M:%S",
             Self::IsoStrict => "%Y-%m-%dT%H:%M:%S%Z",
             Self::Short => "%Y-%m-%d",
-            Self::Default => "%d %h %H:%M %g",
+            Self::Default => "%d %h %H:%M %y",
         }
     }
 
