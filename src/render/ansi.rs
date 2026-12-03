@@ -14,8 +14,13 @@
 /// handle all types of ANSI escaped sequences, only color/style related ones. It also makes some
 /// assumptions that are valid only for this program, namely that all relevant grapheme clusters
 /// are at most sized to a single `char`, so truncating to any arbitrary length will always result
-/// in a coherent output.
+/// in a coherent output, and that escapes alternate between opening a style and resetting it,
+/// as every painter of a row writes them.
 pub fn truncate(s: &str, new_len: usize) -> String {
+    if new_len == 0 {
+        return String::new();
+    }
+
     let mut open_sequence = false;
     let mut resultant = String::new();
     let mut char_count = 0;
@@ -56,4 +61,5 @@ fn truncate_keeps_escapes() {
     let base = format!("{}!!!", Red.bold().paint("Hello World"));
 
     assert_eq!(control, truncate(&base, 5));
+    assert_eq!(truncate(&base, 0), "");
 }
