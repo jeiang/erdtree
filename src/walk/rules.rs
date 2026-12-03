@@ -444,9 +444,9 @@ impl Rules {
 
         #[cfg(not(fd_walk))]
         {
-            let _ = target;
             use crate::fs::inode::identity;
 
+            let _ = target;
             let Some(child) = identity(path) else {
                 // Upstream reports the error, which drops the entry.
                 return true;
