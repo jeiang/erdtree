@@ -5,8 +5,8 @@
 //! points at the rules of its parent, so workers share them without locks.
 //!
 //! Differences from upstream: the type matcher, explicit ignore files and custom ignore file names
-//! are dropped (`erd` never sets them), and errors while reading ignore files are dropped, as `erd`
-//! skipped them before. Matching only answers "ignored" or "not ignored".
+//! are dropped (`erd` never sets them), and errors while reading ignore files are dropped, keeping
+//! the rules read before them. Matching only answers "ignored" or "not ignored".
 
 use crate::fs::stat::{Kind, Stat};
 use ignore::{
