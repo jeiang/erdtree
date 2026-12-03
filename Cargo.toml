@@ -27,7 +27,6 @@ path = "src/main.rs"
 [dependencies]
 clap = { version = "4.6.7", features = ["derive"] }
 clap_complete = "4.6.11"
-config = { version = "0.15.27", default-features = false, features = ["toml"] }
 ctrlc = "3.5.2"
 ignore = "0.4.33"
 
@@ -36,6 +35,7 @@ nu-ansi-term = "0.50.3"
 regex = "1.13.1"
 terminal_size = "0.4.4"
 thiserror = "2.0.21"
+toml = { version = "1.1.8", default-features = false, features = ["parse", "serde", "std"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.190"

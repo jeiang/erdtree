@@ -1,10 +1,10 @@
-use config::{Config, File, Value, ValueKind};
 use error::Error;
 use std::{
     env,
     ffi::OsString,
     path::{Path, PathBuf},
 };
+use toml::{Table, Value};
 
 const ERDTREE_CONFIG_TOML: &str = ".erdtree.toml";
 const ERDTREE_TOML_PATH: &str = "ERDTREE_TOML_PATH";
@@ -48,18 +48,14 @@ enum ArgInstructions {
 /// The command-line arguments that `.erdtree.toml` gives, without a program name. If a
 /// `named_table` is provided then the top-level table in `.erdtree.toml` is ignored and the
 /// configurations specified in the `named_table` will be used instead.
-pub fn parse(config: Config, named_table: Option<&str>) -> Result<Vec<OsString>, Error> {
-    let mut args_map = config.cache.into_table()?;
-
+pub fn parse(mut args_map: Table, named_table: Option<&str>) -> Result<Vec<OsString>, Error> {
     if let Some(table) = named_table {
-        let new_conf = args_map
-            .get(table)
-            .and_then(|conf| conf.clone().into_table().ok())
-            .ok_or_else(|| Error::MissingAltConfig(table.to_owned()))?;
-
-        args_map = new_conf;
+        args_map = match args_map.remove(table) {
+            Some(Value::Table(conf)) => conf,
+            _ => return Err(Error::MissingAltConfig(table.to_owned())),
+        };
     } else {
-        args_map.retain(|_k, v| !matches!(v.kind, ValueKind::Table(_)));
+        args_map.retain(|_k, v| !v.is_table());
     }
 
     let mut parsed_args = Vec::new();
@@ -95,16 +91,18 @@ pub fn parse(config: Config, named_table: Option<&str>) -> Result<Vec<OsString>,
 
 /// Reads in the first `.erdtree.toml` that exists, in [`candidates`] order. Returns `Ok(None)`
 /// when there is no config file; a file that exists but fails to parse is an error.
-pub fn load() -> Result<Option<Config>, Error> {
+pub fn load() -> Result<Option<Table>, Error> {
     let Some(path) = candidates().into_iter().find(|p| p.is_file()) else {
         return Ok(None);
     };
 
-    Config::builder()
-        .add_source(File::from(path))
-        .build()
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(source) => return Err(Error::Read { path, source }),
+    };
+    text.parse()
         .map(Some)
-        .map_err(Error::from)
+        .map_err(|source| Error::InvalidFormat { path, source })
 }
 
 /// Locations of the TOML config in lookup order:
@@ -161,38 +159,21 @@ fn in_erdtree_dir(dir: &Path) -> impl Iterator<Item = PathBuf> + use<> {
 
 /// How the value `arg` of `keyword` from `.erdtree.toml` goes into the arguments vector.
 fn parse_argument(keyword: &str, arg: &Value) -> Result<ArgInstructions, Error> {
-    macro_rules! try_parse_num {
-        ($n:expr_2021) => {
-            usize::try_from($n)
-                .map_err(|_e| Error::InvalidInteger(keyword.to_owned()))
-                .map(|num| {
-                    let parsed = OsString::from(format!("{num}"));
-                    ArgInstructions::PushKeyValue {
-                        parsed_value: parsed,
-                    }
-                })
-        };
-    }
-
-    match &arg.kind {
-        ValueKind::Boolean(val) => {
-            if *val {
-                Ok(ArgInstructions::PushKeyOnly)
-            } else {
-                Ok(ArgInstructions::Pass)
-            }
-        },
-        ValueKind::String(val) => Ok(ArgInstructions::PushKeyValue {
+    match arg {
+        Value::Boolean(true) => Ok(ArgInstructions::PushKeyOnly),
+        Value::Boolean(false) => Ok(ArgInstructions::Pass),
+        Value::String(val) => Ok(ArgInstructions::PushKeyValue {
             parsed_value: OsString::from(val),
         }),
-        ValueKind::I64(val) => try_parse_num!(*val),
-        ValueKind::I128(val) => try_parse_num!(*val),
-        ValueKind::U64(val) => try_parse_num!(*val),
-        ValueKind::U128(val) => try_parse_num!(*val),
-        ValueKind::Array(items) => items
+        Value::Integer(val) => usize::try_from(*val)
+            .map_err(|_e| Error::InvalidInteger(keyword.to_owned()))
+            .map(|num| ArgInstructions::PushKeyValue {
+                parsed_value: OsString::from(num.to_string()),
+            }),
+        Value::Array(items) => items
             .iter()
-            .map(|item| match &item.kind {
-                ValueKind::String(val) => Ok(OsString::from(val)),
+            .map(|item| match item {
+                Value::String(val) => Ok(OsString::from(val)),
                 _ => Err(Error::InvalidArgument(keyword.to_owned())),
             })
             .collect::<Result<Vec<_>, _>>()

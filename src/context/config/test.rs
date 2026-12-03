@@ -1,5 +1,4 @@
 use super::{error::Error, parse};
-use config::{Config, File, FileFormat};
 use std::collections::BTreeMap;
 
 const TOML: &str = r#"
@@ -17,17 +16,14 @@ const TOML: &str = r#"
 "#;
 
 fn parse_str(toml: &str, table: Option<&str>) -> Result<Vec<String>, Error> {
-    let config = Config::builder()
-        .add_source(File::from_str(toml, FileFormat::Toml))
-        .build()?;
-    Ok(parse(config, table)?
+    Ok(parse(toml.parse().unwrap(), table)?
         .into_iter()
         .map(|arg| arg.into_string().unwrap())
         .collect())
 }
 
-/// The arguments by flag: the values of each occurrence, in order. Flags come out in the order
-/// of a hash map, so only their order among themselves is ignored.
+/// The arguments by flag: the values of each occurrence, in order. The order of the flags among
+/// themselves is not part of the contract, so it is ignored.
 fn by_flag(args: &[String]) -> BTreeMap<&str, Vec<Vec<&str>>> {
     let mut flags: BTreeMap<&str, Vec<Vec<&str>>> = BTreeMap::new();
     let mut current = None;
