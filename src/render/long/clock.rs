@@ -172,7 +172,7 @@ fn write_fields(out: &mut Vec<u8>, local: &NaiveDateTime, offset: i32, format: F
             out.push(b':');
             push_pair(out, local.minute());
             out.push(b' ');
-            push_pair(out, local.iso_week().year().unsigned_abs() % 100);
+            push_pair(out, local.year().unsigned_abs() % 100);
         },
         Format::Iso => {
             date(out);
@@ -237,7 +237,7 @@ mod test {
         };
         let mut clock = Clock::default();
 
-        // Also the edges of years, where the ISO week year differs from the year.
+        // Also the edges of years.
         let mut secs: Vec<i64> = [0, 1, 86_399, 86_400, 1_735_689_600, 4_102_444_799]
             .into_iter()
             .collect();
