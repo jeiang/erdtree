@@ -460,9 +460,6 @@ impl Rules {
 /// Opens the file `name` (a relative path) of `dir`: relative to its descriptor `fd` if there is
 /// one, else by path.
 fn open_in(dir: &Path, fd: OpenDir, name: &str) -> io::Result<File> {
-    #[cfg(target_os = "macos")]
-    let fd = fd.filter(|_| crate::fs::fits_path_max(dir.as_os_str().len() + 1 + name.len()));
-
     #[cfg(fd_walk)]
     if let Some(dir) = fd {
         use crate::fs::at::{self, At};
@@ -476,9 +473,6 @@ fn open_in(dir: &Path, fd: OpenDir, name: &str) -> io::Result<File> {
 
 /// The type of `name` in `dir`, following a symlink; `None` if it does not exist.
 fn kind_in(dir: &Path, fd: OpenDir, name: &str) -> Option<Kind> {
-    #[cfg(target_os = "macos")]
-    let fd = fd.filter(|_| crate::fs::fits_path_max(dir.as_os_str().len() + 1 + name.len()));
-
     #[cfg(fd_walk)]
     if let Some(dir) = fd {
         use crate::fs::{

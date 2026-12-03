@@ -35,9 +35,6 @@ pub const PATH_MAX: usize = 4096;
 pub const PATH_MAX: usize = 1024;
 
 /// Whether a path of `len` bytes fits in [`PATH_MAX`], so a path-based system call can take it.
-/// erdtree once read directories, followed symlinks and opened files on macOS by path only; what
-/// did not fit then is not reached relative to a descriptor either, so the output stays the
-/// same.
 #[cfg(target_os = "macos")]
 pub const fn fits_path_max(len: usize) -> bool {
     len < PATH_MAX

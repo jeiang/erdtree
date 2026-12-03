@@ -248,7 +248,7 @@ pub fn three_levels() -> (TempDir, String) {
 /// Creates a chain of `levels` directories `name` below `root` without ever using a path longer
 /// than one name, so the chain can be deeper than `PATH_MAX`. Calls `each` with every directory
 /// before creating the next one in it, and returns the deepest.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub fn chain(
     root: &Path,
     name: &str,

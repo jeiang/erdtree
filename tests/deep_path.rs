@@ -1,6 +1,6 @@
 //! A tree deeper than `PATH_MAX` can only be walked relative to directory descriptors.
 
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", target_os = "macos"))]
 
 mod utils;
 
@@ -14,7 +14,7 @@ use std::{
 use tempfile::TempDir;
 
 /// A tree `deep` of 60 directories of 100 bytes, so that the deepest path is above `PATH_MAX`
-/// (4096), holding `leaf.txt` and what `fill` adds in the deepest directory.
+/// (4096 on Linux, 1024 on macOS), holding `leaf.txt` and what `fill` adds in the deepest directory.
 fn deep_tree(fill: impl FnOnce(RawFd)) -> (TempDir, PathBuf) {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("deep");
