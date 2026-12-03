@@ -17,23 +17,27 @@ pub fn compute_args() -> Result<ArgMatches, Error> {
     // any error, help or version request, take the slow path so that output, error order and
     // exit status stay exactly as they were.
     let mut cmd = with_relations(command());
-
-    match cmd.try_get_matches_from_mut(std::env::args_os()) {
-        Ok(user_args) => return reconcile(cmd, user_args, true),
+    let validated = match cmd.try_get_matches_from_mut(std::env::args_os()) {
+        Ok(user_args) => Some(user_args),
         // Relations do not change help or version text.
         Err(err) if !err.use_stderr() => err.exit(),
-        Err(_) => {},
+        Err(_) => None,
+    };
+
+    let user_args = validated.clone().unwrap_or_else(|| {
+        // Exits for usage errors, like `Command::get_matches`.
+        command()
+            .try_get_matches_from(std::env::args_os())
+            .unwrap_or_else(|err| err.exit())
+    });
+
+    if let Some(config_args) = config_args(&user_args)? {
+        let merged = merge(&cmd, &user_args, &config_args)?;
+        return validate(&mut cmd, merged);
     }
 
-    // Exits for usage errors, like `Command::get_matches`.
-    let user_args = command()
-        .try_get_matches_from(std::env::args_os())
-        .unwrap_or_else(|err| err.exit());
-
-    // A command that has parsed once cannot take `mut_arg`; build another for the relations.
-    let cmd = with_relations(command());
-
-    reconcile(cmd, user_args, false)
+    // Without a config, the command-line is checked against the relations once.
+    validated.map_or_else(|| validate(&mut cmd, std::env::args_os().skip(1)), Ok)
 }
 
 /// The command that parses the command-line and the config file; an argument given twice takes
@@ -42,28 +46,21 @@ fn command() -> Command {
     Context::command().args_override_self(true)
 }
 
-/// Merges the config file, if any, into `user_args`, the matches of the command-line. `cmd` must
-/// carry the relations. `validated` tells that `user_args` was parsed with `cmd` already.
-fn reconcile(
-    mut cmd: Command,
-    user_args: ArgMatches,
-    validated: bool,
-) -> Result<ArgMatches, Error> {
+/// The matches of the config file that applies to `user_args`, the matches of the command-line:
+/// none with `--no-config` or without a config file, which is an error with `--config`.
+fn config_args(user_args: &ArgMatches) -> Result<Option<ArgMatches>, Error> {
     if user_args.get_one::<bool>("no_config").is_some_and(|b| *b) {
-        return cli_only(&mut cmd, user_args, validated);
+        return Ok(None);
     }
 
     let named_table = user_args.get_one::<String>("config").map(String::as_str);
+    let config_args = load_toml_config_args(named_table)?;
 
-    let Some(config_args) = load_toml_config_args(named_table)? else {
-        if named_table.is_some() {
-            return Err(Error::NoToml);
-        }
-        return cli_only(&mut cmd, user_args, validated);
-    };
+    if config_args.is_none() && named_table.is_some() {
+        return Err(Error::NoToml);
+    }
 
-    let final_args = merge(&cmd, &user_args, &config_args)?;
-    validate(&mut cmd, final_args)
+    Ok(config_args)
 }
 
 /// The arguments that `validate` parses: per argument, the command-line value if one was given,
@@ -132,20 +129,6 @@ fn merge(
     }
 
     Ok(final_args)
-}
-
-/// The matches when no config applies: `user_args` as is when `cmd` parsed it already, else the
-/// command-line parsed again with the relations enforced.
-fn cli_only(
-    cmd: &mut Command,
-    user_args: ArgMatches,
-    validated: bool,
-) -> Result<ArgMatches, Error> {
-    if validated {
-        Ok(user_args)
-    } else {
-        validate(cmd, std::env::args_os().skip(1))
-    }
 }
 
 /// Adds the relations between arguments (`requires` and mutual exclusion) to `cmd`.
