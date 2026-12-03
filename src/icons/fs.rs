@@ -14,20 +14,27 @@ pub enum Paint {
 
 /// Looks up the icon glyph and how to paint it.
 ///
-/// Directories and symlinks have icons of their own kind; other entries take the icon of their
-/// name ranked before the extension, of their extension, of their name ranked after the
-/// extension, or the default icon, in that order. Without color the [`Paint`] does not apply.
+/// Symlinks have an icon of their own kind. Directories take the icon of their name, else the
+/// folder icon. Other entries take the icon of their name ranked before the extension, of their
+/// extension, of their name ranked after the extension, or the default icon, in that order.
+/// Without color the [`Paint`] does not apply.
 ///
 /// `target` is the path of a symlink's target, whose extension is used if given; otherwise the
 /// extension of the entry's name is.
 pub fn lookup(kind: Kind, target: Option<&Path>, file_name: &OsStr) -> (&'static str, Paint) {
-    match kind {
-        Kind::Dir => return ("\u{f413}", Paint::FileStyle),
-        Kind::Symlink => return ("\u{f482}", Paint::FileStyle),
-        _ => {},
+    if kind == Kind::Symlink {
+        return ("\u{f482}", Paint::FileStyle);
     }
 
     let name = NAME_ICON_MAP.get(file_name).copied();
+
+    if kind == Kind::Dir {
+        return match name {
+            Some((Rank::BeforeExt(code), icon)) => (icon, Paint::Fixed(code)),
+            Some((Rank::AfterExt, icon)) => (icon, Paint::FileStyle),
+            None => ("\u{f413}", Paint::FileStyle),
+        };
+    }
     if let Some((Rank::BeforeExt(code), icon)) = name {
         return (icon, Paint::Fixed(code));
     }
@@ -99,6 +106,10 @@ mod test {
         assert_eq!(
             lookup(Kind::Dir, rs, OsStr::new("x.rs")),
             ("\u{f413}", Paint::FileStyle)
+        );
+        assert_eq!(
+            lookup(Kind::Dir, None, OsStr::new(".git")),
+            ("\u{f1d3}", Paint::FileStyle)
         );
         assert_eq!(
             lookup(Kind::Symlink, rs, OsStr::new("x.rs")),
