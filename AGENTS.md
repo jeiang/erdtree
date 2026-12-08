@@ -44,7 +44,7 @@ Pitfalls:
 
 ## Development Commands
 
-Run commands inside the Nix dev shell (`flake.nix`, toolchain from `rust-toolchain.toml` via rust-overlay): `nix develop -c <cmd>`, or `nix develop` once.
+Commands need the Nix dev shell (`flake.nix`, toolchain from `rust-toolchain.toml` via rust-overlay): pi's `run` is already inside it; elsewhere `nix develop -c <cmd>`.
 
 ```sh
 cargo build                     # debug build
@@ -67,7 +67,7 @@ nix build                       # crane release build (result/bin/erd); `nix run
 - Platform code: gate with `#[cfg(unix)]` / `#[cfg(windows)]` at module, field, and match-arm level (see `src/fs/`, `src/tree/columns.rs`). The fd-relative walk of Linux and macOS is `#[cfg(fd_walk)]`, a cfg `src/build.rs` sets for those two targets; write `fd_walk`, not `any(target_os = "linux", target_os = "macos")`. Windows builds on stable (hard-link identity via `windows-sys` in `src/fs/inode.rs`); CI builds and tests Windows, so keep both platforms compiling.
 - Options are `Copy` + clap `ValueEnum` enums where practical. Global immutable state uses `OnceLock`/`LazyLock`; the only shared mutable statics are the `fs::probe::Probed` latches (whether a newer system call is available).
 - New CLI flag: add it to `Context` (or a sub-struct) with a doc comment (clap uses it as help text), make sure TOML kebab/snake keys map to it, then update the literal `erd --help` output in `README.md` (Usage section).
-- `CONTRIBUTING.md`: document what the code cannot say (constraints, invariants, external facts); no comments that restate the code; update README for user-visible changes; output changes need integration tests; open an issue before a PR. No commit-style rule is defined.
+- `CONTRIBUTING.md`: document what the code cannot say (constraints, invariants, external facts); no comments that restate the code; update README for user-visible changes; output changes need integration tests; open an issue before a PR.
 
 ## Important Files
 
@@ -89,7 +89,7 @@ nix build                       # crane release build (result/bin/erd); `nix run
 - Cargo; no workspace, no Cargo features, no profile overrides. CI installs the `rust-toolchain.toml` version with `rustup toolchain install`; the `msrv` job overrides it with `RUSTUP_TOOLCHAIN: 1.88.0`. When raising `rust-version` in `Cargo.toml`, update that job.
 - macOS start-up: the binary must link only `libSystem` (check `otool -L target/release/erd`); dyld loading frameworks cost about 1.5 ms per run. `src/build.rs` passes `-Wl,-dead_strip_dylibs` on macOS. Do not enable a dependency feature that links a framework.
 - Windows builds on stable Rust and runs in CI (clippy and tests). `tests/data` is marked `-text` in `.gitattributes` so fixture sizes stay byte-exact on Windows.
-- Dependabot (`.github/dependabot.yml`) opens weekly PRs for `cargo` and `github-actions`. Run `cargo deny check` locally with `nix develop -c nix shell nixpkgs#cargo-deny -c cargo deny check`; new dependency licenses must be added to `deny.toml` deliberately.
+- Dependabot (`.github/dependabot.yml`) opens weekly PRs for `cargo` and `github-actions`. Run `cargo deny check` locally with `nix shell nixpkgs#cargo-deny -c cargo deny check`; new dependency licenses must be added to `deny.toml` deliberately.
 - `Cargo.lock` is committed; releases build with `--locked`. Do not hand-edit it.
 
 ## Testing & QA
@@ -109,4 +109,4 @@ nix build                       # crane release build (result/bin/erd); `nix run
 
 ## Commits
 
-Sign every commit (`git commit -S`): the `jeiang/.dotfiles` flake pins this repository and moves that pin only onto signed commits.
+Sign every commit (`git commit -S`): the `jeiang/.dotfiles` flake pins this repository and moves that pin only onto signed commits. Merge a pull request with a merge commit or a squash: GitHub cannot sign the commits a rebase merge re-creates.
