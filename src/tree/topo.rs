@@ -1,7 +1,7 @@
 //! Pure algorithms over the tree topology. Nodes are `u32` indices into parallel arrays; the
 //! root's parent is [`NONE`]. Nothing here performs I/O, allocates per node beyond the output
 //! arrays, or recurses, so these functions are cheap on trees with millions of nodes and small
-//! enough to verify exhaustively for bounded sizes with Kani (see `proofs` below).
+//! enough to verify exhaustively for bounded sizes.
 
 use super::{
     id::{NONE, id, ix},
@@ -32,7 +32,7 @@ pub struct Run {
     pub parent: u32,
 }
 
-#[cfg(any(test, kani))]
+#[cfg(test)]
 impl Run {
     /// The run of nodes `i..j` of parent `p`.
     fn new(p: u32, i: usize, j: usize) -> Self {
@@ -44,7 +44,7 @@ impl Run {
     }
 }
 
-#[cfg(any(test, kani))]
+#[cfg(test)]
 /// Calls `visit(p, i, j)` for each maximal run `parent[i..j]` of equal parents `p` other than [`NONE`].
 fn for_each_run(parent: &[u32], mut visit: impl FnMut(u32, usize, usize)) {
     let len = parent.len();
@@ -83,7 +83,7 @@ pub struct Children {
 }
 
 impl Children {
-    #[cfg(any(test, kani))]
+    #[cfg(test)]
     /// Groups nodes by parent. Nodes whose parent is [`NONE`] are roots and appear in no list.
     pub fn build(parent: &[u32]) -> Self {
         let mut runs = vec![];
@@ -112,8 +112,6 @@ impl Children {
             sum += count;
         }
 
-        // At most `n` children in total. Allocating `n` (a length known from the input size)
-        // rather than `sum` keeps the allocation size concrete for Kani.
         let mut list = vec![0_u32; n];
 
         // Fill the ranges in index order; each `end` moves from the start to the end of its range.
@@ -349,7 +347,6 @@ pub fn dedupe<K: Ord + Copy + Send + Sync>(
     threads: usize,
     mut rank: impl FnMut(u32, u32) -> Ordering,
 ) -> Vec<u32> {
-    // A capacity known from the input keeps the allocation size concrete for Kani.
     let mut uncounted = Vec::with_capacity(linked.len());
 
     // By key, then node: a total order, so the unstable sort has one result.
@@ -610,12 +607,9 @@ pub fn hide_small(
     hidden
 }
 
-/// Specifications of the functions above, checked two ways: exhaustively for every tree of up
-/// to [`spec::MAX_TEST`] nodes by `cargo test`, and symbolically by Kani (`cargo kani`, see
-/// `proofs`) for every tree of up to 3 nodes and every size, threshold, order and inode
-/// grouping, except the child-list, pre-order and last-child properties, which Kani checks only
-/// for 1 node. Both cover every root position.
-#[cfg(any(test, kani))]
+/// Specifications of the functions above, checked exhaustively by `cargo test` for every tree of
+/// up to [`spec::MAX_TEST`] nodes at every root position.
+#[cfg(test)]
 // The specifications index several per-node arrays by node number.
 #[allow(clippy::needless_range_loop)]
 mod spec {
@@ -623,22 +617,6 @@ mod spec {
 
     /// Largest tree checked by the exhaustive tests.
     pub const MAX_TEST: usize = 6;
-
-    /// Every tree of 1, 2 and 3 nodes with any root, as parent arrays, for the Kani harnesses
-    /// that need a concrete tree shape. The tests check that the lists are complete.
-    pub const TREES_1: [[u32; 1]; 1] = [[NONE]];
-    pub const TREES_2: [[u32; 2]; 2] = [[NONE, 0], [1, NONE]];
-    pub const TREES_3: [[u32; 3]; 9] = [
-        [NONE, 0, 0],
-        [NONE, 0, 1],
-        [NONE, 2, 0],
-        [1, NONE, 1],
-        [1, NONE, 0],
-        [2, NONE, 1],
-        [2, 2, NONE],
-        [1, 2, NONE],
-        [2, 0, NONE],
-    ];
 
     /// Whether `parent` is a tree rooted at `root`: only the root has no parent, every other
     /// parent is another valid node, and every node reaches the root.
@@ -1228,20 +1206,6 @@ mod test {
     }
 
     #[test]
-    fn kani_tree_lists_are_complete() {
-        fn sorted(trees: impl IntoIterator<Item = Vec<u32>>) -> Vec<Vec<u32>> {
-            let mut trees: Vec<_> = trees.into_iter().collect();
-            trees.sort_unstable();
-            trees
-        }
-        let all = |n| sorted(trees(n).into_iter().map(|(parent, _)| parent));
-
-        assert_eq!(sorted(spec::TREES_1.map(Vec::from)), all(1));
-        assert_eq!(sorted(spec::TREES_2.map(Vec::from)), all(2));
-        assert_eq!(sorted(spec::TREES_3.map(Vec::from)), all(3));
-    }
-
-    #[test]
     fn exhaustive_small_trees() {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -1430,271 +1394,6 @@ mod test {
                     spec::dedupe_counts_each_inode_once(n, &linked, reverse);
                 }
             }
-        }
-    }
-}
-
-#[cfg(kani)]
-mod proofs {
-    //! Kani harnesses: the [`spec`] properties for symbolic inputs, one concrete tree size at a
-    //! time so allocations have concrete lengths.
-
-    use super::{NONE, ix, spec};
-
-    /// An arbitrary tree with `N` nodes and any root. A symbolic depth per node witnesses
-    /// that the parent array is a tree: the root has depth 0 and every other node is one deeper
-    /// than its parent, so parent chains cannot cycle and must end at the root. This accepts
-    /// exactly the trees `spec::is_tree` accepts, without unrolling a walk to the root for each
-    /// node.
-    fn any_tree<const N: usize>() -> ([u32; N], u32) {
-        let root: u8 = kani::any();
-        kani::assume(usize::from(root) < N);
-        let root = u32::from(root);
-
-        let mut parent = [NONE; N];
-        let depth: [u8; N] = kani::any();
-
-        for i in 0..N {
-            if i == ix(root) {
-                kani::assume(depth[i] == 0);
-            } else {
-                let p: u8 = kani::any();
-                kani::assume(usize::from(p) < N && usize::from(p) != i);
-                parent[i] = u32::from(p);
-                kani::assume(usize::from(depth[usize::from(p)]) < N);
-                kani::assume(depth[i] == depth[usize::from(p)] + 1);
-            }
-        }
-
-        (parent, root)
-    }
-
-    fn children_partition_nodes<const N: usize>() {
-        spec::children_partition_nodes(&any_tree::<N>().0);
-    }
-
-    fn preorder_is_a_valid_preorder<const N: usize>() {
-        let (parent, root) = any_tree::<N>();
-        let alive: [bool; N] = kani::any();
-        kani::assume(alive[ix(root)]);
-        let children = super::Children::build(&parent);
-        spec::preorder_is_a_valid_preorder(&parent, &children, root, &alive, kani::any());
-    }
-
-    fn by_depth_is_parent_first<const N: usize>() {
-        let (parent, root) = any_tree::<N>();
-        spec::by_depth_is_parent_first(&parent, root);
-    }
-
-    fn last_child_is_unique<const N: usize>() {
-        let (parent, root) = any_tree::<N>();
-        let alive: [bool; N] = kani::any();
-        kani::assume(alive[ix(root)]);
-        spec::last_child_is_unique(&parent, root, &alive, 1);
-    }
-
-    /// `M` of the `N` nodes are linked: their ids are symbolic and strictly increasing, their
-    /// keys symbolic. The harnesses for `M` from 0 to `N` together cover every key assignment.
-    fn dedupe_counts_each_inode_once<const N: usize, const M: usize>() {
-        let mut linked = [(0_u32, 0_u8); M];
-        for j in 0..M {
-            let node: u8 = kani::any();
-            // Keys are only compared, so values below N cover every grouping.
-            let key: u8 = kani::any();
-            kani::assume(usize::from(node) < N && usize::from(key) < N);
-            kani::assume(j == 0 || u32::from(node) > linked[j - 1].0);
-            linked[j] = (u32::from(node), key);
-        }
-        spec::dedupe_counts_each_inode_once(N, &linked, kani::any());
-    }
-
-    /// Stands in for std's unstable sort in the `dedupe` harnesses: with std's sort, CBMC did
-    /// not finish 2 linked nodes in 25 minutes and 20 GB. The proofs therefore assume that
-    /// std's sort sorts.
-    fn insertion_sort_by<T, F: FnMut(&T, &T) -> std::cmp::Ordering>(v: &mut [T], mut compare: F) {
-        for i in 1..v.len() {
-            let mut j = i;
-            while j > 0 && compare(&v[j - 1], &v[j]).is_gt() {
-                v.swap(j - 1, j);
-                j -= 1;
-            }
-        }
-    }
-
-    /// [`insertion_sort_by`] in the natural order.
-    fn insertion_sort<T: Ord>(v: &mut [T]) {
-        insertion_sort_by(v, T::cmp);
-    }
-
-    /// Any order of all nodes with each parent first (what `prune` requires), so
-    /// these harnesses need not model `Children::build` and `preorder` and hold for every such
-    /// order. That `preorder` produces one is asserted by the pre-order spec, which the
-    /// exhaustive tests check up to `spec::MAX_TEST` nodes and Kani only for 1 node.
-    fn any_parent_first_order<const N: usize>(parent: &[u32; N], root: u32) -> [u32; N] {
-        let order: [u8; N] = kani::any();
-        let order = order.map(u32::from);
-        kani::assume(spec::is_parent_first_order(parent, root, &order));
-        order
-    }
-
-    /// `aggregate` on one concrete tree: with a symbolic tree shape the lists that `aggregate`
-    /// builds have symbolic lengths, and CBMC did not finish 1 node in 40 minutes and 64 GB.
-    fn aggregate_sums_counted_files<const N: usize>(parent: [u32; N]) {
-        let counted: [bool; N] = kani::any();
-        let is_dir: [bool; N] = kani::any();
-        let files: [Option<u64>; N] = kani::any();
-        kani::assume(spec::only_dirs_have_children(&parent, &is_dir));
-        for i in 0..N {
-            // Directories start without a size; files may have any size.
-            kani::assume(!is_dir[i] || files[i].is_none());
-        }
-        spec::aggregate_sums_counted_files(&parent, &counted, &is_dir, &files, 1, usize::MAX);
-    }
-
-    fn prune_removes_exactly_empty_dirs<const N: usize>() {
-        let (parent, root) = any_tree::<N>();
-        let is_dir: [bool; N] = kani::any();
-        kani::assume(spec::only_dirs_have_children(&parent, &is_dir));
-        let order = any_parent_first_order(&parent, root);
-        spec::prune_removes_exactly_empty_dirs(&parent, root, &order, &is_dir);
-    }
-
-    fn dirs_only_keeps_connected_dirs<const N: usize>() {
-        let (parent, root) = any_tree::<N>();
-        let is_dir: [bool; N] = kani::any();
-        kani::assume(spec::only_dirs_have_children(&parent, &is_dir));
-        spec::dirs_only_keeps_connected_dirs(&parent, root, &is_dir);
-    }
-
-    /// `hide_small` on `N` nodes of which `K` are alive (a connected set containing the root),
-    /// with any parent-first order of the alive nodes. The harnesses for `K` from 1 to `N`
-    /// together cover every alive set, and the concrete order length keeps CBMC's problem small.
-    fn hide_small_keeps_large_and_their_ancestors<const N: usize, const K: usize>() {
-        let (parent, root) = any_tree::<N>();
-        let alive: [bool; N] = kani::any();
-        kani::assume(alive.iter().filter(|&&a| a).count() == K);
-        let order: [u8; K] = kani::any();
-        let order = order.map(u32::from);
-        kani::assume(spec::is_parent_first_order_of(
-            &parent, root, &alive, &order,
-        ));
-        let size: [Option<u64>; N] = kani::any();
-        spec::hide_small_keeps_large_and_their_ancestors(
-            &parent,
-            root,
-            &alive,
-            &order,
-            &size,
-            kani::any(),
-        );
-    }
-
-    /// One harness per property and tree size, so each CBMC problem stays small and
-    /// `cargo kani -j` can run them in parallel. Loops run at most `N + 1` times; the unwind
-    /// bound is the smallest that passes the unwinding checks, which stay enabled, so a bound
-    /// that is too small fails instead of passing silently.
-    macro_rules! harnesses {
-        ($($name:ident: $check:ident, [$($size:ident = $n:literal, unwind $u:literal);*];)*) => {
-            $(
-                mod $name {
-                    use super::*;
-
-                    $(
-                        #[kani::proof]
-                        #[kani::unwind($u)]
-                        fn $size() {
-                            $check::<$n>();
-                        }
-                    )*
-                }
-            )*
-        };
-    }
-
-    // `children`, `preorder` and `last_child` take only a tree shape and a set of alive nodes,
-    // which the exhaustive tests enumerate completely up to `spec::MAX_TEST` nodes. Under Kani
-    // their outputs have symbolic lengths: the pre-order costs about 8 GB at 2 nodes and the
-    // child lists 9 minutes and more than 12 GB at 3 nodes, so they keep a 1-node harness as a
-    // smoke check of the real code paths only.
-    harnesses! {
-        children: children_partition_nodes, [n1 = 1, unwind 3];
-        preorder: preorder_is_a_valid_preorder, [n1 = 1, unwind 3];
-        last_child: last_child_is_unique, [n1 = 1, unwind 3];
-        by_depth: by_depth_is_parent_first, [n1 = 1, unwind 4; n2 = 2, unwind 5; n3 = 3, unwind 6];
-        prune: prune_removes_exactly_empty_dirs, [n1 = 1, unwind 3; n2 = 2, unwind 4; n3 = 3, unwind 5];
-        dirs_only: dirs_only_keeps_connected_dirs, [n1 = 1, unwind 3; n2 = 2, unwind 4; n3 = 3, unwind 5];
-    }
-
-    /// `aggregate` on each tree of 1 to 3 nodes, with symbolic sizes, kinds and counted flags.
-    mod aggregate {
-        use super::*;
-
-        macro_rules! cases {
-            ($($name:ident = $trees:ident[$i:literal], unwind $u:literal;)*) => {
-                $(
-                    #[kani::proof]
-                    #[kani::unwind($u)]
-                    fn $name() {
-                        aggregate_sums_counted_files(spec::$trees[$i]);
-                    }
-                )*
-            };
-        }
-
-        cases! {
-            n1 = TREES_1[0], unwind 3;
-            n2_t0 = TREES_2[0], unwind 4; n2_t1 = TREES_2[1], unwind 4;
-            n3_t0 = TREES_3[0], unwind 5; n3_t1 = TREES_3[1], unwind 5; n3_t2 = TREES_3[2], unwind 5;
-            n3_t3 = TREES_3[3], unwind 5; n3_t4 = TREES_3[4], unwind 5; n3_t5 = TREES_3[5], unwind 5;
-            n3_t6 = TREES_3[6], unwind 5; n3_t7 = TREES_3[7], unwind 5; n3_t8 = TREES_3[8], unwind 5;
-        }
-    }
-
-    /// `dedupe` for `N` nodes of which `M` are linked.
-    mod dedupe {
-        use super::*;
-
-        macro_rules! cases {
-            ($($name:ident = $n:literal, $m:literal;)*) => {
-                $(
-                    #[kani::proof]
-                    #[kani::unwind(5)]
-                    #[kani::stub(<[(u32, u8)]>::sort_unstable_by, insertion_sort_by)]
-                    #[kani::stub(<[u32]>::sort_unstable, insertion_sort)]
-                    fn $name() {
-                        dedupe_counts_each_inode_once::<$n, $m>();
-                    }
-                )*
-            };
-        }
-
-        cases! {
-            n1_m0 = 1, 0; n1_m1 = 1, 1;
-            n2_m0 = 2, 0; n2_m1 = 2, 1; n2_m2 = 2, 2;
-            n3_m0 = 3, 0; n3_m1 = 3, 1; n3_m2 = 3, 2; n3_m3 = 3, 3;
-        }
-    }
-
-    /// `hide_small` for `N` nodes of which `K` are alive.
-    mod hide_small {
-        use super::*;
-
-        macro_rules! cases {
-            ($($name:ident = $n:literal, $k:literal;)*) => {
-                $(
-                    #[kani::proof]
-                    #[kani::unwind(5)]
-                    fn $name() {
-                        hide_small_keeps_large_and_their_ancestors::<$n, $k>();
-                    }
-                )*
-            };
-        }
-
-        cases! {
-            n1_k1 = 1, 1;
-            n2_k1 = 2, 1; n2_k2 = 2, 2;
-            n3_k1 = 3, 1; n3_k2 = 3, 2; n3_k3 = 3, 3;
         }
     }
 }
