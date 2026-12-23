@@ -62,6 +62,9 @@ fn main() -> ExitCode {
 }
 
 fn run() -> Result<(), Box<dyn Error>> {
+    #[cfg(target_os = "linux")]
+    fs::at::reserve_open_files();
+
     // Color is only ever used on a terminal unless forced; parse `LS_COLORS` while clap works.
     let prefetched = (stdout().is_terminal()
         && std::env::var_os("LS_COLORS").is_some_and(|v| !v.is_empty()))

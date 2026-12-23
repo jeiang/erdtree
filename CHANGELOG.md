@@ -16,6 +16,7 @@ This project adheres to [Semantic Versioning](http://semver.org/).
 - macOS: the long view (`--long`) looks up extended attributes only of files whose listing does not already rule them out: 45,000 entries with a warm cache 45 ms to 33 ms.
 - With several threads, a large directory (more than about 2,000 entries, on macOS 16,000) is visited while it is still being listed: 100,000 files in one directory with a warm cache 91 ms to 59 ms on macOS, 33 ms to 21 ms on Linux.
 - Release binaries are built with fat link-time optimization and stripped: 4.6 MB to 2.4 MB on macOS, 5.6 MB to 3.2 MB on Linux. They abort on a panic, after restoring the terminal.
+- Linux: with many threads, the walk no longer stops for milliseconds while the kernel enlarges its table of open files: 88,000 crate sources with `--threads 48` and a warm cache 20 ms to 14 ms.
 
 ### Changed
 - An inode reached more than once (hard links, or a directory reached again through `--follow`) now always counts towards the directory of the entry not reached through a symlink, then of the entry with the least path. Before, the directory that got the size depended on the order in which directories were read. Totals are unchanged.

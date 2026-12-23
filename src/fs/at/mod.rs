@@ -27,7 +27,7 @@ use linux as sys;
 use macos as sys;
 
 #[cfg(target_os = "linux")]
-pub use linux::{for_each_dirent, getdents, inode_order_is_useless};
+pub use linux::{for_each_dirent, getdents, inode_order_is_useless, reserve_open_files};
 #[cfg(target_os = "macos")]
 pub use macos::Names;
 pub use sys::stat_fd;
