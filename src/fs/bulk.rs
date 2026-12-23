@@ -43,6 +43,10 @@ const FILE: u32 =
 /// A data vault: `lstat` of it fails (`EPERM`) without an entitlement, a bulk read reports it.
 const UF_DATAVAULT: u32 = 0x0000_0080;
 
+/// `EF_NO_XATTRS` (`sys/stat.h`) of `ATTR_CMNEXT_EXT_FLAGS`: no extended attributes. APFS leaves it
+/// out for some files that have none.
+const EF_NO_XATTRS: u64 = 0x0000_0002;
+
 #[derive(Clone, Copy)]
 pub struct Request {
     list: libc::attrlist,
@@ -77,11 +81,19 @@ impl Request {
                 volattr: 0,
                 dirattr: 0,
                 fileattr: FILE,
-                forkattr: 0,
+                // With `FSOPT_ATTR_CMN_EXTENDED`, more common attributes.
+                forkattr: libc::ATTR_CMNEXT_EXT_FLAGS,
             },
             common,
             fields,
         }
+    }
+
+    /// Stops asking for the extended flags; whether it did ask for them.
+    pub const fn without_extended_flags(&mut self) -> bool {
+        let asked = self.list.forkattr != 0;
+        self.list.forkattr = 0;
+        asked
     }
 }
 
@@ -118,7 +130,7 @@ pub fn read(
                 (&raw mut list).cast::<c_void>(),
                 buf.as_mut_ptr().cast::<c_void>(),
                 buf.len(),
-                0,
+                u64::from(libc::FSOPT_ATTR_CMN_EXTENDED),
             )
         };
         usize::try_from(ret).map_err(|_| io::Error::last_os_error())
@@ -268,7 +280,7 @@ fn parse<'a>(
     let _vol = c.u32()?;
     let _dir = c.u32()?;
     let file = c.u32()?;
-    let _fork = c.u32()?;
+    let extended = c.u32()?;
 
     // `ATTR_CMN_ERROR` directly follows the attribute sets (getattrlistbulk(2)); only a record
     // whose attributes could not be read carries it, and such a record holds just the name.
@@ -321,6 +333,7 @@ fn parse<'a>(
     let nlink = c.take(file, libc::ATTR_FILE_LINKCOUNT, Cursor::u32)?;
     let blocks = c.take(file, libc::ATTR_FILE_ALLOCSIZE, Cursor::u64)?;
     let size = c.take(file, libc::ATTR_FILE_DATALENGTH, Cursor::u64)?;
+    let ext_flags = c.take(extended, libc::ATTR_CMNEXT_EXT_FLAGS, Cursor::u64)?;
 
     let stat = (|| {
         if common & req.common != req.common || flags? & UF_DATAVAULT != 0 {
@@ -350,6 +363,8 @@ fn parse<'a>(
             nlink: u64::from(nlink?.min(u32::from(u16::MAX))),
             uid: uid?,
             gid: gid?,
+            // The long view shows whether the target of a symlink has any.
+            no_xattrs: !kind.is_symlink() && ext_flags.is_some_and(|f| f & EF_NO_XATTRS != 0),
             modified: modified.and_then(|(secs, nanos)| time(fields.modified, secs, nanos)),
             accessed: accessed.and_then(|(secs, nanos)| time(fields.accessed, secs, nanos)),
             created: created.and_then(|(secs, nanos)| time(fields.created, secs, nanos)),
@@ -364,7 +379,10 @@ fn parse<'a>(
 #[cfg(test)]
 mod test {
     use super::*;
-    use crate::fs::at::{self, test::ALL};
+    use crate::fs::{
+        at::{self, test::ALL},
+        xattr::has_xattrs,
+    };
     use std::{
         collections::BTreeSet,
         fs,
@@ -426,8 +444,11 @@ mod test {
             if let Some(kind) = kind {
                 assert_eq!(kind, std.kind, "{}", path.display());
             }
-            if let Some(got) = stat {
+            if let Some(mut got) = stat {
                 assert!(!got.kind.is_dir(), "{}", path.display());
+                if std::mem::take(&mut got.no_xattrs) {
+                    assert!(!has_xattrs(&path, None), "{}", path.display());
+                }
                 assert_eq!(format!("{got:?}"), format!("{std:?}"), "{}", path.display());
             }
         }
@@ -454,6 +475,13 @@ mod test {
         // SAFETY: a valid path.
         assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o644) }, 0);
         let _socket = std::os::unix::net::UnixListener::bind(p("socket")).unwrap();
+        fs::write(p("tagged"), "").unwrap();
+        let c = std::ffi::CString::new(p("tagged").as_os_str().as_bytes()).unwrap();
+        // SAFETY: a valid path and name, and a buffer of the given size.
+        let set = unsafe {
+            libc::setxattr(c.as_ptr(), c"user.erd".as_ptr(), b"1".as_ptr().cast(), 1, 0, 0)
+        };
+        assert_eq!(set, 0);
         fs::write(p("modes"), "").unwrap();
         fs::set_permissions(
             p("modes"),

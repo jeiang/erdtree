@@ -93,6 +93,7 @@ fn from_stat(s: &libc::stat, fields: Fields) -> Stat {
         nlink: u64::from(s.st_nlink),
         uid: s.st_uid,
         gid: s.st_gid,
+        no_xattrs: false,
         modified: time(fields.modified, s.st_mtime, s.st_mtime_nsec),
         accessed: time(fields.accessed, s.st_atime, s.st_atime_nsec),
         created: time(fields.created, s.st_birthtime, s.st_birthtime_nsec),

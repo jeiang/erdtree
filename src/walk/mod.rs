@@ -75,6 +75,11 @@ impl Record<'_> {
     /// Whether the entry has extended attributes (following a symlink).
     #[cfg(unix)]
     pub fn has_xattrs(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        if self.stat.no_xattrs {
+            return false;
+        }
+
         crate::fs::xattr::has_xattrs(
             self.path,
             #[cfg(fd_walk)]

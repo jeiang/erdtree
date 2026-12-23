@@ -138,6 +138,8 @@ impl Lister {
                     fill_readdir(listing, fd, found);
                     break;
                 },
+                // Systems before macOS 10.15 do not know the extended flags.
+                Err(_) if seen == 0 && self.req.without_extended_flags() => {},
                 _ => break,
             }
         }
