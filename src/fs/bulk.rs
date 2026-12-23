@@ -479,7 +479,14 @@ mod test {
         let c = std::ffi::CString::new(p("tagged").as_os_str().as_bytes()).unwrap();
         // SAFETY: a valid path and name, and a buffer of the given size.
         let set = unsafe {
-            libc::setxattr(c.as_ptr(), c"user.erd".as_ptr(), b"1".as_ptr().cast(), 1, 0, 0)
+            libc::setxattr(
+                c.as_ptr(),
+                c"user.erd".as_ptr(),
+                b"1".as_ptr().cast(),
+                1,
+                0,
+                0,
+            )
         };
         assert_eq!(set, 0);
         fs::write(p("modes"), "").unwrap();
