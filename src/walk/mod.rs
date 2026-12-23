@@ -12,7 +12,7 @@
 //! `std::fs::read_dir` (see [`listing`]).
 
 use crate::{
-    fs::stat::{Fields, Stat},
+    fs::stat::{Fields, Kind, Stat},
     sync::unpoisoned,
 };
 use std::{
@@ -82,14 +82,14 @@ impl Record<'_> {
         )
     }
 
-    /// Whether the target of the entry, which must be a symlink, exists.
-    pub fn target_exists(&self) -> bool {
+    /// What the entry, which must be a symlink, leads to, if that exists.
+    pub fn target_kind(&self) -> Option<Kind> {
         #[cfg(fd_walk)]
         if let Some(at) = self.at {
-            return at::target_exists(at);
+            return Some(at::stat_at(at, true, Fields::default()).ok()?.kind);
         }
 
-        self.path.exists()
+        Some(fs::metadata(self.path).ok()?.file_type().into())
     }
 
     /// Opens the entry for reading, following a symlink.
@@ -1102,7 +1102,6 @@ where
 #[cfg(test)]
 mod test {
     use super::*;
-    use crate::fs::stat::Kind;
     use ignore::overrides::Override;
     use std::collections::BTreeSet;
 

@@ -27,6 +27,7 @@ This project adheres to [Semantic Versioning](http://semver.org/).
 - The legacy `.erdtreerc` config file (deprecated since 3.x) and `$ERDTREE_CONFIG_PATH` are no longer read; an existing `.erdtreerc` is silently ignored. Move its options to `.erdtree.toml`.
 
 ### Bug Fixes
+- `--disk-usage line` and `word` never finished on a symlink to a FIFO without a writer, or to a device without an end such as `/dev/zero`. Of symlinks only those to regular files are read now; the others show `-`.
 - With a config file, an option value or a directory that starts with `-` lost its meaning: `--pattern=-a` failed with `unexpected argument '-a'`, and `erd -- -x` walked the current directory with `--one-file-system`. Both now behave as without a config.
 - The default `--time-format` showed the two-digit ISO week year, so a file modified on 30 December 2024 showed `25`. It now shows the calendar year.
 - Directories whose path is longer than `PATH_MAX` are now walked (on Linux and macOS), including their ignore files and `--follow` loop checks; before, they were silently left out.
