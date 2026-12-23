@@ -13,13 +13,13 @@ priv struct Counter {
 /// final line without a terminator counts, and words are separated by Unicode white space. `size` is
 /// the length of the file, or 0 if unknown: after that many bytes the read that would find its end is
 /// saved.
-pub fn count_text(fd: i32, words: bool, size: u64, mut buf: std.bytes.Bytes) -> u64 needs { Sys } {
+pub fn count_text(fd: i32, words: bool, size: u64, mut buf: std.bytes.Bytes) -> u64 needs { Disk } {
     let c = Counter {}
     // Bytes of a character that the last read cut, at the start of `buf`.
     let kept: u64 = 0
     let total: u64 = 0
     loop {
-        let got = try { Sys.read(fd, mut buf.slice_mut(kept, buf.len()))? } catch {
+        let got = try { Disk.read(fd, mut buf.slice_mut(kept, buf.len()))? } catch {
             std.os.Errno { code } => if code == std.os.EINTR { continue } else { return NO_SIZE },
         }
         if got <= 0 { break }

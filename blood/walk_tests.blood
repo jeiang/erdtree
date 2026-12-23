@@ -1,0 +1,93 @@
+/// The parallel walk on made-up disks. Under the VM the workers are fibers whose interleaving a seed
+/// decides, so a failure can be replayed.
+namespace erd
+
+const MADE_NAMES: [str; 6] = ["a", "b", ".h", "x.log", "B", "\u{e9}"]
+const IGNORE_LINES: [str; 7] = ["a*", "!a3", "*.log*", "/b*", "*/", "!.h*", "a*/b*"]
+
+fn draw_disk(mut t: std.Tape, most: u64) -> MadeDisk {
+    let d = MadeDisk {
+        entries: [Made { name: "r", kind: KIND_DIR }], chunk: 1 + t.pick(6), bulk: t.pick(2) == 1, apfs: t.pick(2) == 1, vague: t.pick(4) == 1,
+    }
+    let dirs: Vec<u64> = [0]
+    for i in 1..=t.pick(most + 1) {
+        let up = dirs[t.pick(dirs.len())]
+        let kind = match t.pick(8) { 0 | 1 | 2 | 3 => KIND_FILE, 4 | 5 | 6 => KIND_DIR, _ => KIND_SYMLINK }
+        let x = Made { name: "${MADE_NAMES[t.pick(6)]}$i", parent: up, kind, inode: i }
+        if kind == KIND_DIR { dirs.push(i) }
+        if kind == KIND_SYMLINK { x.target = t.pick(i) }
+        if kind == KIND_FILE {
+            x.size = t.pick(5) * 700
+            let twin = t.pick(i)
+            if t.pick(4) == 1 && d.entries[twin].kind == KIND_FILE {
+                x.inode = d.entries[twin].inode
+                x.size = d.entries[twin].size
+            }
+            if t.pick(5) == 1 && !d.has_ignore(up) {
+                x.name = ".gitignore"
+                for _ in 0..1 + t.pick(3) { x.text.push("${IGNORE_LINES[t.pick(7)]}\n") }
+            }
+        }
+        d.entries[up].kids.push(i)
+        d.entries.push(move x)
+    }
+    d
+}
+
+fn MadeDisk.has_ignore(d: MadeDisk, dir: u64) -> bool { d.child(dir, b".gitignore") is .Some(_) }
+
+/// The rows of the tree below `/r` as `plan` walks it, sorted by `o`. Checks that no descriptor is left
+/// open or used after it was closed, and that the ones `plan` allows for suffice.
+fn rows(made: MadeDisk, plan: WalkPlan, o: Opts) -> Vec<str> needs { std.tasks.Tasks, std.sys.Clock, std.r#test.Asserts } {
+    let own = made.clone()
+    own.limit = plan.threads * (plan.open_max + 4)
+    let disk = std.sync.Shared.new_mutex<MadeDisk>(move own)
+    let tree = provide { Disk = InMemory(disk.share()) } { Tree.build(move walk(plan), o, Stamp { sec: 0, ns: 0 }, .None) }
+    let (open, misused, refused) = std.sync.Shared.with_mutex<MadeDisk, (u64, u64, u64)>(disk, |mut d: MadeDisk| -> (u64, u64, u64) { (d.open, d.misused, d.refused) })
+    std.sync.Shared.release_mutex(move disk)
+    assert open == 0
+    assert misused == 0
+    assert refused == 0
+    let out: Vec<str> = ["ignored ${tree.cols.ignored}"]
+    for i in tree.order {
+        let k = i.to_u64()
+        let size = if tree.cols.size[k] == NO_SIZE { "-" } else { "${tree.cols.size[k]}" }
+        out.push("${tree.cols.depth[k]} ${tree.cols.flags[k]} $size ${std.text.from_utf8_lossy(tree.cols.name(k))}")
+    }
+    out
+}
+
+fn draw_plan(mut t: std.Tape) -> WalkPlan {
+    let plan = WalkPlan {
+        root: std.bytes.Bytes.from_vec(b"/r"), threads: 1, metric: METRIC_LOGICAL, level: NONE, solo_ns: 0, follow: t.pick(3) == 1,
+        count_ignored: true, max_depth: if t.pick(4) == 1 { t.pick(4).to_u32() } else { NONE }, open_max: 1 + t.pick(3),
+    }
+    plan.base.git = t.pick(3) != 1
+    plan.base.hide = t.pick(2) == 1
+    plan
+}
+
+/// Walks a random disk with one worker and with several.
+fn agree(mut t: std.Tape) needs { std.tasks.Tasks, std.sys.Clock, std.r#test.Asserts } {
+    let made = draw_disk(mut t, 24)
+    let plan = draw_plan(mut t)
+    let o = Opts { sort: Sort { by: BY_NAME } }
+    let alone = rows(made, plan, o)
+    plan.threads = 2 + t.pick(3)
+    assert rows(made, plan, o) == alone
+}
+
+test "every interleaving of the workers finds what one worker does" (seed: u64, mut t: std.Tape) {
+    std.tasks.fiber_seed(seed)
+    provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic, std.sys.Clock = std.tasks.SimClock } { agree(mut t) }
+}
+
+// Fibers only take turns at calls of the disk and when they wait; threads also between single atomics.
+test "threads find what one worker does" (seed: u64) {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock = std.sys.Clock.Live } {
+        for round in 0..500 {
+            let t = std.tape.fresh(seed * 1000 + round)
+            agree(mut t)
+        }
+    }
+}

@@ -207,7 +207,8 @@ priv fn RowFormat.write_branches(f: RowFormat, t: Tree, id: u32, mut m: RowMemor
     out.push_bytes(m.bytes)
     let flags = t.cols.flags[id.to_u64()]
     let g = f.glyphs(inside || f.follow && flags & IS_LINK != 0)
-    out.push_bytes(if flags & IS_LAST == 0 { g.child } else if f.layout == LAYOUT_INVERTED { g.last_down } else { g.last_up })
+    let piece: [u8] = if flags & IS_LAST == 0 { g.child } else if f.layout == LAYOUT_INVERTED { g.last_down } else { g.last_up }
+    out.push_bytes(piece)
 }
 
 /// Appends the row of entry `id`.

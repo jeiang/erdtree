@@ -40,7 +40,7 @@ pub struct Stamp {
 }
 
 /// Metadata of one entry, as `lstat` reports it.
-@derive(Copy)
+@derive(Copy, Eq)
 pub struct Meta {
     pub kind: u8 = KIND_OTHER
     /// Whether it is certain that there are no extended attributes.
@@ -111,6 +111,8 @@ pub fn meta_of(st: std.sys.CStat) -> Meta {
 
 pub shareable extern service Sys {
     @target(os: "macos") fn getattrlistbulk(fd: i32, mut list: AttrList, mut buf: [u8], options: u64) -> i32 fails { std.os.Errno } = "getattrlistbulk";
+    @target(os: "macos") fn getdirentries(fd: i32, @ptr mut buf: [u8], size: u64, mut base: i64) -> i64 fails { std.os.Errno } = "__getdirentries64";
+    @target(os: "linux") fn getdents(fd: i32, @ptr mut buf: [u8], size: u64) -> i64 fails { std.os.Errno } = "getdents64";
     @target(os: "macos") fn fstatfs(fd: i32, @ptr mut buf: [u8]) -> i32 = "fstatfs";
     @target(os: "macos") fn sysctl_i32(name: std.ffi.CStr, mut out: i32, mut len: u64, newp: u64, newlen: u64) -> i32 = "sysctlbyname";
     @target(os: "macos") fn listxattr_mac(@ptr path: [u8], names: u64, size: u64, position: u32, options: i32) -> i64 = "listxattr";
@@ -118,7 +120,8 @@ pub shareable extern service Sys {
     @target(os: "linux") fn listxattrat(number: i64, dir: i64, @ptr name: [u8], flags: u64, names: u64, size: u64) -> i64 fails { std.os.Errno } = "syscall";
     @target(os: "linux", os: "macos") fn openat(dir: i32, @ptr name: [u8], flags: i32, ...mode: u32) -> i32 fails { std.os.Errno } = "openat";
     @target(os: "linux", os: "macos") fn fstatat(dir: i32, @ptr name: [u8], mut st: std.sys.CStat, flags: i32) -> i32 fails { std.os.Errno } = "fstatat";
-    @target(os: "linux", os: "macos") fn fstat(fd: i32, mut st: std.sys.CStat) -> i32 fails { std.os.Errno } = "fstat";
+    @target(os: "macos") fn fstat(fd: i32, mut st: std.sys.CStat) -> i32 = "fstat";
+    @target(os: "linux") fn statx(dir: i32, @ptr name: [u8], flags: i32, mask: u32, @ptr mut out: [u8]) -> i32 = "statx";
     @target(os: "linux", os: "macos") fn fcntl(fd: i32, cmd: i32, ...arg: i32) -> i32 fails { std.os.Errno } = "fcntl";
     fn readlinkat(dir: i32, @ptr name: [u8], mut buf: [u8]) -> i64 = "readlinkat";
     fn read(fd: i32, mut buf: [u8]) -> i64 fails { std.os.Errno } = "read";
@@ -135,10 +138,7 @@ pub shareable extern service Sys {
     fn strncpy(@ptr mut to: [u8], from: u64, n: u64) -> u64 = "strncpy";
 }
 
-/// Opens the entry `name`, which ends in a NUL, of the directory open as `dir`, as a directory or
-/// else for reading, without waiting for the other end of a FIFO. A symlink is only followed with
-/// `follow`.
-pub fn open_at(dir: i32, name: [u8], directory: bool, follow: bool) -> i32 needs { Sys } fails { std.os.Errno } {
+priv fn open_at(dir: i32, name: [u8], directory: bool, follow: bool) -> i32 needs { Sys } fails { std.os.Errno } {
     let flags = std.os.O_RDONLY | std.os.O_CLOEXEC
     flags |= if directory { std.os.o_directory() } else { std.os.O_NONBLOCK }
     if !follow { flags |= std.os.o_nofollow() }
@@ -149,44 +149,111 @@ pub fn open_at(dir: i32, name: [u8], directory: bool, follow: bool) -> i32 needs
     }
 }
 
-/// The metadata of the entry `name`, which ends in a NUL, of the directory open as `dir`, if it can
-/// be read.
-pub fn stat_at(dir: i32, name: [u8], follow: bool, fields: Fields) -> Option<Meta> needs { Sys, std.os.Libc } {
+priv fn stat_at(dir: i32, name: [u8], follow: bool, fields: Fields) -> Option<Meta> needs { Sys } {
     let flags = if follow { 0 } else { std.os.AT_SYMLINK_NOFOLLOW }
+    if std.os.target() is .Linux { return statx_at(dir, name, flags, fields) }
     let st = std.sys.zero_stat()
     try { let _ = Sys.fstatat(dir, name, mut st, flags)? } catch { std.os.Errno { .. } => return .None }
-    let m = meta_of(st)
-    // `fstatat` has no creation time on Linux.
-    if std.os.target() is .Linux && fields.created { m.created = birth_at(dir, name, flags) }
-    .Some(m)
+    .Some(meta_of(st))
 }
 
-/// The metadata of the file open as `fd`.
-pub fn stat_fd(fd: i32, fields: Fields) -> Option<Meta> needs { Sys, std.os.Libc } {
-    let st = std.sys.zero_stat()
-    try { let _ = Sys.fstat(fd, mut st)? } catch { std.os.Errno { .. } => return .None }
-    let m = meta_of(st)
-    if std.os.target() is .Linux && fields.created { m.created = birth_at(fd, b"\x00", AT_EMPTY_PATH) }
-    .Some(m)
+priv fn stat_open(fd: i32, fields: Fields) -> Option<Meta> needs { Sys } {
+    if std.os.target() is .MacOs {
+        let st = std.sys.zero_stat()
+        return if Sys.fstat(fd, mut st) == 0 { .Some(meta_of(st)) } else { .None }
+    }
+    statx_at(fd, b"\x00", AT_EMPTY_PATH, fields)
 }
 
 priv const AT_EMPTY_PATH: i32 = 0x1000
+// What to ask `statx` for.
+priv const STATX_BASIC: u32 = 0x1 | 0x4 | 0x100 | 0x200 | 0x400
+priv const STATX_MODE: u32 = 0x2
+priv const STATX_OWNER: u32 = 0x8 | 0x10
+priv const STATX_ATIME: u32 = 0x20
+priv const STATX_MTIME: u32 = 0x40
 priv const STATX_BTIME: u32 = 0x800
 
-priv fn birth_at(dir: i32, name: [u8], flags: i32) -> Stamp needs { std.os.Libc } {
-    let at = std.os.DirFd.from_raw(dir)
-    let buf = std.bytes.Bytes.from_vec(name.to_vec())
-    let stx = std.os.zero_statx()
-    let ok = try {
-        at.statx_in(buf, 0, name.len() - 1, flags, STATX_BTIME, mut stx)?
-        true
-    } catch { std.os.Errno { .. } => false }
-    let _ = std.os.DirFd.into_raw(move at)
-    if ok && stx.mask & STATX_BTIME != 0 { Stamp { sec: stx.btime_sec, ns: stx.btime_nsec } } else { Stamp {} }
+/// `stat_at` with `statx`, whose result has one layout everywhere and tells the creation time.
+priv fn statx_at(dir: i32, name: [u8], flags: i32, fields: Fields) -> Option<Meta> needs { Sys } {
+    let mask = STATX_BASIC
+    if fields.mode { mask |= STATX_MODE }
+    if fields.owner { mask |= STATX_OWNER }
+    if fields.accessed { mask |= STATX_ATIME }
+    if fields.modified { mask |= STATX_MTIME }
+    if fields.created { mask |= STATX_BTIME }
+    let b: [u8; 256] = [0; 256]
+    if std.os.target() is .Linux { if Sys.statx(dir, name, flags, mask, mut b) != 0 { return .None } }
+    let mode = std.bytes.load_u16_le(b, 28)
+    .Some(Meta {
+        kind: kind_of_mode(mode), mode,
+        nlink: std.bytes.load_u32_le(b, 16), uid: std.bytes.load_u32_le(b, 20), gid: std.bytes.load_u32_le(b, 24),
+        ino: std.bytes.load_u64_le(b, 32), size: std.bytes.load_u64_le(b, 40), blocks: std.bytes.load_u64_le(b, 48),
+        dev: std.bytes.load_u32_le(b, 136).to_u64() << 32 | std.bytes.load_u32_le(b, 140).to_u64(),
+        accessed: load_stamp(b, 64), modified: load_stamp(b, 112),
+        created: if std.bytes.load_u32_le(b, 0) & STATX_BTIME != 0 { load_stamp(b, 80) } else { Stamp {} },
+    })
+}
+
+/// The time at `q` of a structure of the kernel: seconds and nanoseconds, eight bytes apart.
+pub fn load_stamp(raw: [u8], q: u64) -> Stamp {
+    Stamp { sec: std.bytes.load_u64_le(raw, q).to_i64(), ns: std.bytes.load_u32_le(raw, q + 8) }
+}
+
+/// An entry of a listing: its name is `name..name + len`, before a NUL.
+@derive(Copy)
+pub struct Dirent {
+    pub name: u64
+    pub len: u64
+    pub kind: u8
+}
+
+priv fn list_dir(fd: i32, mut buf: [u8]) -> u64 needs { Sys } {
+    loop {
+        let base: i64 = 0
+        let size = buf.len()
+        let n = try {
+            if std.os.target() is .MacOs { Sys.getdirentries(fd, mut buf, size, mut base)? } else { Sys.getdents(fd, mut buf, size)? }
+        } catch {
+            std.os.Errno { code } => if code == std.os.EINTR { continue } else { 0 },
+        }
+        return n.to_u64()
+    }
+}
+
+/// The entry at `at` of what `list_dir` read, which moves on to the next one. Leaves out `.` and `..`,
+/// and ends at a malformed entry.
+@inline
+pub fn next_dirent(buf: [u8], mut at: u64) -> Option<Dirent> {
+    while buf.len() - at >= 24 {
+        let end = at + std.bytes.load_u16_le(buf, at + 16).to_u64()
+        if end < at + 24 || end > buf.len() { break }
+        let name = at + (if std.os.linux() { 19 } else { 21 })
+        let kind = kind_of_dtype(buf[name - 1])
+        let len = if std.os.linux() { name_len(buf, name, end) } else { std.bytes.load_u16_le(buf, at + 18).to_u64() }
+        if len == 0 || len >= end - name { break }
+        at = end
+        if buf[name] == '.' && (len == 1 || len == 2 && buf[name + 1] == '.') { continue }
+        return .Some(Dirent { name, len, kind })
+    }
+    at = buf.len()
+    .None
+}
+
+/// The length of the name at `name` of an entry that ends at `end`: it is padded with at most eight
+/// bytes, so its NUL is among the last eight.
+@inline
+@overflow(wrap)
+priv fn name_len(buf: [u8], name: u64, end: u64) -> u64 {
+    let last = std.bytes.load_u64_le(buf, end - 8)
+    // Of a short entry, they start before the name.
+    if end - 8 < name { last |= (1 << ((name - (end - 8)) * 8)) - 1 }
+    let zeros = (last - 0x0101_0101_0101_0101) & ~last & 0x8080_8080_8080_8080
+    end - 8 + zeros.trailing_zeros() / 8 - name
 }
 
 /// The canonical form of `path`.
-pub fn canonical(path: [u8]) -> std.bytes.Bytes needs { Sys, std.os.Libc } fails { std.os.Errno } {
+pub fn canonical(path: [u8]) -> std.bytes.Bytes needs { Sys } fails { std.os.Errno } {
     let from = std.bytes.Bytes.from_vec(path.to_vec())
     from.push_byte(0)
     let out = std.bytes.Bytes.zeroed(4097)
@@ -207,26 +274,35 @@ pub fn ignore_sigpipe() needs { Sys } { let _ = Sys.signal(13, 1) }
 /// What went wrong, for a message.
 pub fn errno_message(code: i32) -> str needs { Sys } { "${Sys.errno_text(code).to_str() ?? "Unknown error"} (os error $code)" }
 
-/// Another descriptor of the file open as `fd`, or -1.
-pub fn dup_fd(fd: i32) -> i32 needs { Sys } {
+/// Another descriptor of the file open as `fd`, the lowest free one from `least` on, or -1.
+priv fn dup_from(fd: i32, least: i32) -> i32 needs { Sys } {
     let cmd = if std.os.target() is .Linux { 1030 } else { 67 }
-    try { Sys.fcntl(fd, cmd, 0)? } catch { std.os.Errno { .. } => -1 }
+    try { Sys.fcntl(fd, cmd, least)? } catch { std.os.Errno { .. } => -1 }
+}
+
+/// With several threads, Linux stops every `open` of the process for up to seconds each time its table of
+/// descriptors grows (`synchronize_rcu`).
+priv fn reserve_fds(n: u64) needs { Sys } {
+    if std.os.target() is .Linux {
+        let high = dup_from(2, n.to_i32())
+        if high >= 0 { let _ = Sys.close(high) }
+    }
 }
 
 /// Reads the rest of the file open as `fd`, and closes it. An error ends it early.
-pub fn read_all(fd: i32) -> Vec<u8> needs { Sys } {
+pub fn read_all(fd: i32) -> Vec<u8> needs { Disk } {
     let out: Vec<u8> = []
     let len: u64 = 0
     loop {
         if out.len() - len < 4096 { out.resize_u8(std.num.max(8192, out.len() * 2), 0) }
         let end = out.len()
-        let n = try { Sys.read(fd, mut out.slice_mut(len, end))? } catch {
+        let n = try { Disk.read(fd, mut out.slice_mut(len, end))? } catch {
             std.os.Errno { code } => if code == std.os.EINTR { continue } else { 0 },
         }
         if n <= 0 { break }
         len += n.to_u64()
     }
-    let _ = Sys.close(fd)
+    Disk.close(fd)
     out.truncate(len)
     out
 }
@@ -263,9 +339,7 @@ pub fn user_name(uid: u32) -> Option<str> needs { Sys } { name_at(Sys.getpwuid(u
 /// The name of group `gid`, if it has one. Not thread-safe.
 pub fn group_name(gid: u32) -> Option<str> needs { Sys } { name_at(Sys.getgrgid(gid)) }
 
-/// Whether the entry `name`, which ends in a NUL, of the directory open as `dir` has extended attributes,
-/// following a symlink; `.None` when the system cannot tell without its path. A failing call means none.
-pub fn has_xattrs_at(dir: i32, name: [u8]) -> Option<bool> needs { Sys } {
+priv fn list_xattrs_at(dir: i32, name: [u8]) -> Option<bool> needs { Sys } {
     if std.os.target() is .Linux {
         // Linux has it since 6.13, with this number on x86-64 and arm64. A sandbox may refuse it with `EPERM`.
         try { return .Some(Sys.listxattrat(465, dir.to_i64(), name, 0, 0, 0)? > 0) } catch {
@@ -277,12 +351,66 @@ pub fn has_xattrs_at(dir: i32, name: [u8]) -> Option<bool> needs { Sys } {
 
 priv const ENOSYS: i32 = 38
 
-/// Whether the entry at `path`, which ends in a NUL, has extended attributes, following a symlink.
-/// A failing call means none.
-pub fn has_xattrs(path: [u8]) -> bool needs { Sys } {
+priv fn list_xattrs(path: [u8]) -> bool needs { Sys } {
     if std.os.target() is .MacOs {
         Sys.listxattr_mac(path, 0, 0, 0, 0) > 0
     } else {
         Sys.listxattr_linux(path, 0, 0) > 0
     }
+}
+
+/// The file system as the walk uses it. Names and paths end in a NUL. Tests put one of their own in
+/// place of `Disk.Live`.
+pub shareable service Disk {
+    /// Opens the entry `name` of the directory open as `dir`, as a directory or else for reading, without
+    /// waiting for the other end of a FIFO. A symlink is only followed with `follow`.
+    fn open(dir: i32, name: [u8], directory: bool, follow: bool) -> i32 fails { std.os.Errno };
+    /// Opens the directory at `path`, which has no NUL and any length; -1 if it cannot.
+    fn open_long(path: [u8]) -> i32;
+    fn close(fd: i32);
+    /// Another descriptor of the file open as `fd`, or -1.
+    fn dup(fd: i32) -> i32;
+    /// Makes room for `n` descriptors while there is one thread.
+    fn reserve(n: u64);
+    /// The metadata of the entry `name` of the directory open as `dir`, if it can be read.
+    fn stat(dir: i32, name: [u8], follow: bool, fields: Fields) -> Option<Meta>;
+    /// The metadata of the file open as `fd`.
+    fn stat_fd(fd: i32, fields: Fields) -> Option<Meta>;
+    /// Reads the next entries of the directory open as `fd` into `buf`, for `next_dirent`, and returns how
+    /// many bytes they take: none at its end, or if it cannot be read.
+    fn list(fd: i32, mut buf: [u8]) -> u64;
+    /// Reads the next entries with their metadata, for `bulk_decode`; zero is the end.
+    fn list_bulk(fd: i32, req: AttrList, mut buf: [u8]) -> u64 fails { std.os.Errno };
+    /// Whether the metadata of `list_bulk` agrees with that of `stat` on the volume of `fd`.
+    fn bulk_agrees(fd: i32) -> bool;
+    fn read(fd: i32, mut buf: [u8]) -> i64 fails { std.os.Errno };
+    /// The length of the target of a symlink, written to `buf`.
+    fn read_link(dir: i32, name: [u8], mut buf: [u8]) -> i64;
+    /// Whether the entry `name` of the directory open as `dir` has extended attributes, following a
+    /// symlink; `.None` when the system cannot tell without its path. A failing call means none.
+    fn has_xattrs_at(dir: i32, name: [u8]) -> Option<bool>;
+    /// Whether the entry at `path` has extended attributes, following a symlink. A failing call means none.
+    fn has_xattrs(path: [u8]) -> bool;
+    fn pause(micros: u32);
+}
+
+/// The file system of the machine.
+pub layer Disk.Live: Disk needs { Sys, std.os.Libc } {
+    fn open(dir: i32, name: [u8], directory: bool, follow: bool) -> i32 fails { std.os.Errno } { open_at(dir, name, directory, follow)? }
+    fn open_long(path: [u8]) -> i32 {
+        try { std.os.DirFd.into_raw(move std.os.DirFd.open_path_bytes(std.bytes.Bytes.from_vec(path.to_vec()), true)?) } catch { std.os.Errno { .. } => -1 }
+    }
+    fn close(fd: i32) { let _ = Sys.close(fd) }
+    fn dup(fd: i32) -> i32 { dup_from(fd, 0) }
+    fn reserve(n: u64) { reserve_fds(n) }
+    fn stat(dir: i32, name: [u8], follow: bool, fields: Fields) -> Option<Meta> { stat_at(dir, name, follow, fields) }
+    fn stat_fd(fd: i32, fields: Fields) -> Option<Meta> { stat_open(fd, fields) }
+    fn list(fd: i32, mut buf: [u8]) -> u64 { list_dir(fd, mut buf) }
+    fn list_bulk(fd: i32, req: AttrList, mut buf: [u8]) -> u64 fails { std.os.Errno } { bulk_read(fd, req, mut buf)? }
+    fn bulk_agrees(fd: i32) -> bool { is_apfs(fd) }
+    fn read(fd: i32, mut buf: [u8]) -> i64 fails { std.os.Errno } { Sys.read(fd, mut buf)? }
+    fn read_link(dir: i32, name: [u8], mut buf: [u8]) -> i64 { Sys.readlinkat(dir, name, mut buf) }
+    fn has_xattrs_at(dir: i32, name: [u8]) -> Option<bool> { list_xattrs_at(dir, name) }
+    fn has_xattrs(path: [u8]) -> bool { list_xattrs(path) }
+    fn pause(micros: u32) { let _ = Sys.usleep(micros) }
 }

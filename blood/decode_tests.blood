@@ -1,0 +1,67 @@
+/// Decoders of what the kernel and files hold.
+namespace erd
+
+test "any bytes are decoded within their bounds" (seed: u64, mut t: std.Tape) {
+    let raw = t.bytes(120)
+    let at: u64 = 0
+    while next_dirent(raw, mut at) is .Some(e) { assert e.name + e.len < raw.len() }
+    assert at == raw.len()
+    let req = bulk_request(Fields { mode: t.pick(2) == 1, owner: t.pick(2) == 1, modified: t.pick(2) == 1, xattrs: t.pick(2) == 1 })
+    let entry = BulkEntry {}
+    at = 0
+    while at < raw.len() {
+        let next = bulk_decode(raw, at, req, 1, mut entry)
+        assert next > at && next <= raw.len()
+        assert entry.name + entry.len <= next
+        at = next
+    }
+}
+
+test "a record of a bulk read gives back its metadata" (seed: u64, mut t: std.Tape) {
+    let fields = Fields {
+        mode: t.pick(2) == 1, owner: t.pick(2) == 1, modified: t.pick(2) == 1, accessed: t.pick(2) == 1, created: t.pick(2) == 1, xattrs: t.pick(2) == 1,
+    }
+    let kind = match t.pick(3) { 0 => KIND_FILE, 1 => KIND_SYMLINK, _ => KIND_FIFO }
+    let m = Meta { kind, dev: 1, ino: t.pick(1 << 40), nlink: 1 + t.pick(100).to_u32(), size: t.pick(1 << 40), blocks: t.pick(1 << 30) }
+    if fields.mode { m.mode = (match kind { KIND_FILE => 0x8000, KIND_SYMLINK => 0xa000, _ => 0x1000 }) | t.pick(4096).to_u16() }
+    if fields.owner {
+        m.uid = t.pick(1 << 32).to_u32()
+        m.gid = t.pick(1 << 32).to_u32()
+    }
+    if fields.modified { m.modified = Stamp { sec: 0 - t.pick(1 << 33).to_i64(), ns: t.pick(1_000_000_000).to_u32() } }
+    if fields.accessed { m.accessed = Stamp { sec: t.pick(1 << 33).to_i64(), ns: 5 } }
+    if fields.created { m.created = Stamp { sec: t.pick(1 << 33).to_i64(), ns: 6 } }
+    let bare = t.pick(2) == 1
+    m.no_xattrs = fields.xattrs && bare && kind != KIND_SYMLINK
+    let name = b"some name"
+    let buf: Vec<u8> = Vec.zeroed_u8(256)
+    let req = bulk_request(fields)
+    let end = bulk_encode(mut buf, 0, req, name, m, bare)
+    let e = BulkEntry {}
+    assert bulk_decode(buf, 0, req, 1, mut e) == end
+    assert e.known && buf.view_of()[e.name..e.name + e.len].eq(name)
+    assert e.meta == m
+}
+
+test "lines and words do not depend on how a file is read" (seed: u64, mut t: std.Tape) {
+    let text = ""
+    let word_count: u64 = 0
+    let blank = true
+    for _ in 0..t.pick(40) {
+        let k = t.pick(8)
+        text.push(["a", "\u{e9}", "\u{1f600}", "word", " ", "\n", "\u{2003}", "\t"][k])
+        if k < 4 && blank { word_count += 1 }
+        blank = k >= 4
+    }
+    let made = MadeDisk { entries: [Made { name: "r", kind: KIND_DIR, kids: [1] }, Made { name: "f", text: text.clone() }] }
+    let disk = std.sync.Shared.new_mutex<MadeDisk>(move made)
+    let buf = std.bytes.Bytes.zeroed(4 + t.pick(12))
+    let (lines, words) = provide { Disk = InMemory(disk.share()) } {
+        let first = open_file(std.os.AT_FDCWD, b"/r/f\x00", false)
+        let second = open_file(std.os.AT_FDCWD, b"/r/f\x00", false)
+        (count_text(first, false, 0, mut buf), count_text(second, true, 0, mut buf))
+    }
+    std.sync.Shared.release_mutex(move disk)
+    assert lines == std.bytes.of_str(text).view_of().count_byte('\n') + (if text.is_empty() || text.ends_with("\n") { 0 } else { 1 })
+    assert words == word_count
+}

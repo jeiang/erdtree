@@ -72,7 +72,7 @@ pub fn Found.note(mut f: Found, name: [u8]) {
 
 /// Adds the rules of the directory open as `fd`, whose entries' names start at `at` in their paths.
 /// Its ignore files are those in `found`.
-pub fn Rules.enter(mut r: Rules, base: BaseRules, fd: i32, at: u64, found: Found) needs { Sys, std.os.Libc } {
+pub fn Rules.enter(mut r: Rules, base: BaseRules, fd: i32, at: u64, found: Found) needs { Disk } {
     if found.any() {
         let node = load_node(fd, at, found, base.git, top_of(r.chain, base))
         r.chain.push(move node)
@@ -86,7 +86,7 @@ priv fn top_of(chain: Vec<RuleNode>, base: BaseRules) -> Option<view RuleNode> {
 }
 
 /// Works out whether any rule can apply in the current directory.
-pub fn Rules.settle(mut r: Rules, base: BaseRules) needs { Sys, std.os.Libc } {
+pub fn Rules.settle(mut r: Rules, base: BaseRules) needs { Disk } {
     let active = !base.excluded.is_empty()
     let in_repo = false
     if top_of(r.chain, base) is .Some(top) {
@@ -100,10 +100,10 @@ pub fn Rules.settle(mut r: Rules, base: BaseRules) needs { Sys, std.os.Libc } {
     r.active = active
 }
 
-priv fn load_node(fd: i32, at: u64, found: Found, git: bool, above: Option<view RuleNode>) -> RuleNode needs { Sys, std.os.Libc } {
+priv fn load_node(fd: i32, at: u64, found: Found, git: bool, above: Option<view RuleNode>) -> RuleNode needs { Disk } {
     let node = RuleNode { at }
-    let dot_git: Option<Meta> = if found.git { stat_at(fd, b".git\x00", true, Fields {}) } else { .None }
-    node.repo = dot_git is .Some(_) || found.jj && stat_at(fd, b".jj\x00", true, Fields {}) is .Some(_)
+    let dot_git: Option<Meta> = if found.git { Disk.stat(fd, b".git\x00", true, Fields {}) } else { .None }
+    node.repo = dot_git is .Some(_) || found.jj && Disk.stat(fd, b".jj\x00", true, Fields {}) is .Some(_)
     if found.ignore { node.ignore = load_globs(fd, b".ignore\x00") }
     if git && found.gitignore { node.git = load_globs(fd, b".gitignore\x00") }
     if dot_git is .Some(m) {
@@ -122,15 +122,15 @@ priv fn load_node(fd: i32, at: u64, found: Found, git: bool, above: Option<view 
 
 /// The rules of the file `name`, which ends in a NUL, relative to the directory open as `fd`; none if
 /// it cannot be read.
-priv fn load_globs(fd: i32, name: [u8]) -> Globs needs { Sys } {
+priv fn load_globs(fd: i32, name: [u8]) -> Globs needs { Disk } {
     let g = Globs.new()
-    let file = try { open_at(fd, name, false, true)? } catch { std.os.Errno { .. } => return g }
+    let file = try { Disk.open(fd, name, false, true)? } catch { std.os.Errno { .. } => return g }
     g.add_file(read_all(file))
     g
 }
 
 /// The `info/exclude` of the worktree at `fd`, whose `.git` is a file that names the git directory.
-priv fn load_worktree_exclude(fd: i32) -> Globs needs { Sys } {
+priv fn load_worktree_exclude(fd: i32) -> Globs needs { Disk } {
     let none = Globs.new()
     let .Some(link) = first_line(fd, b".git\x00") else { return none }
     if !link.view_of().starts_with(b"gitdir: ") { return none }
@@ -149,8 +149,8 @@ priv fn load_worktree_exclude(fd: i32) -> Globs needs { Sys } {
 }
 
 /// The first line of the file `name`, which ends in a NUL, if it is UTF-8.
-priv fn first_line(fd: i32, name: [u8]) -> Option<std.bytes.Bytes> needs { Sys } {
-    let file = try { open_at(fd, name, false, true)? } catch { std.os.Errno { .. } => return .None }
+priv fn first_line(fd: i32, name: [u8]) -> Option<std.bytes.Bytes> needs { Disk } {
+    let file = try { Disk.open(fd, name, false, true)? } catch { std.os.Errno { .. } => return .None }
     let data = read_all(file)
     if data.is_empty() { return .None }
     let end = std.bytes.find_byte(data, 0, data.len(), '\n')
@@ -171,7 +171,7 @@ pub fn join_path(dir: [u8], name: str) -> std.bytes.Bytes {
 
 /// The rules of the directories above `root`, a canonical path. Only git rules at or below the
 /// nearest repository apply, so those above it are not read.
-pub fn BaseRules.add_above(mut b: BaseRules, root: [u8]) needs { Sys, std.os.Libc } {
+pub fn BaseRules.add_above(mut b: BaseRules, root: [u8]) needs { Disk } {
     b.root_at = if root.len() == 1 { 1 } else { root.len() + 1 }
     let inner: Vec<RuleNode> = []
     let end = root.len()
@@ -189,10 +189,10 @@ pub fn BaseRules.add_above(mut b: BaseRules, root: [u8]) needs { Sys, std.os.Lib
         if b.git && !in_repo {
             path.truncate(dir_len)
             path.push_str(".git\x00")
-            let dot_git = stat_at(std.os.AT_FDCWD, path, true, Fields {})
+            let dot_git = Disk.stat(std.os.AT_FDCWD, path, true, Fields {})
             path.truncate(dir_len)
             path.push_str(".jj\x00")
-            in_repo = dot_git is .Some(_) || stat_at(std.os.AT_FDCWD, path, true, Fields {}) is .Some(_)
+            in_repo = dot_git is .Some(_) || Disk.stat(std.os.AT_FDCWD, path, true, Fields {}) is .Some(_)
             node.repo = in_repo
             path.truncate(dir_len)
             path.push_str(".gitignore\x00")
@@ -201,9 +201,9 @@ pub fn BaseRules.add_above(mut b: BaseRules, root: [u8]) needs { Sys, std.os.Lib
                 path.truncate(dir_len)
                 path.push_byte(0)
                 if m.kind == KIND_FILE {
-                    if (try open_at(std.os.AT_FDCWD, path, true, true)).ok() is .Some(fd) {
+                    if (try Disk.open(std.os.AT_FDCWD, path, true, true)).ok() is .Some(fd) {
                         node.exclude = load_worktree_exclude(fd)
-                        let _ = Sys.close(fd)
+                        Disk.close(fd)
                     }
                 } else {
                     path.truncate(dir_len)
@@ -304,11 +304,11 @@ pub fn env_path(name: str) -> Option<std.bytes.Bytes> needs { std.sys.Env } {
 }
 
 /// Git's global gitignore: the file `core.excludesFile` names, else the default one.
-priv fn load_global(e: GitEnv) -> Globs needs { Sys, std.os.Libc } {
+priv fn load_global(e: GitEnv) -> Globs needs { Disk } {
     for file in e.files {
         let path = file.clone()
         path.push_byte(0)
-        let fd = try { open_at(std.os.AT_FDCWD, path, false, true)? } catch { std.os.Errno { .. } => continue }
+        let fd = try { Disk.open(std.os.AT_FDCWD, path, false, true)? } catch { std.os.Errno { .. } => continue }
         let .Some(name) = excludes_file(read_all(fd)) else { continue }
         path.clear()
         for i in 0..name.len() {
@@ -320,10 +320,10 @@ priv fn load_global(e: GitEnv) -> Globs needs { Sys, std.os.Libc } {
 }
 
 /// The rules of the regular file at `path`.
-priv fn load_file(file: [u8]) -> Globs needs { Sys, std.os.Libc } {
+priv fn load_file(file: [u8]) -> Globs needs { Disk } {
     let path = std.bytes.Bytes.from_vec(file.to_vec())
     path.push_byte(0)
-    let .Some(m) = stat_at(std.os.AT_FDCWD, path, true, Fields {}) else { return Globs.new() }
+    let .Some(m) = Disk.stat(std.os.AT_FDCWD, path, true, Fields {}) else { return Globs.new() }
     if m.kind == KIND_FILE { load_globs(std.os.AT_FDCWD, path) } else { Globs.new() }
 }
 

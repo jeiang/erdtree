@@ -2,7 +2,7 @@
 namespace erd
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.os.Libc, Sys, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.os.Libc, Sys, Disk = Disk.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
         ignore_sigpipe()
         try {
             run()?
@@ -32,7 +32,7 @@ pub fn main() -> u8 {
 priv fn io_message(kind: std.sys.IoKind) -> str needs { Sys } { if kind is .Other { code } { errno_message(code) } else { "$kind" } }
 
 /// The options of the command line, with those it leaves out from the configuration file.
-priv fn read_options() -> Opts needs { std.sys.Env, Sys, std.os.Libc } fails { Refusal } {
+priv fn read_options() -> Opts needs { std.sys.Env, Disk, Sys, std.os.Libc } fails { Refusal } {
     let given = parse_args(std.os.args_bytes())?
     if !given.has("no-config") {
         let table = given.text("config")
@@ -49,7 +49,7 @@ priv fn read_options() -> Opts needs { std.sys.Env, Sys, std.os.Libc } fails { R
     Opts.from_given(move given, default_threads())?
 }
 
-priv fn run() needs { std.sys.Stdio, std.sys.Env, std.sys.Clock, Sys, std.os.Libc, std.tasks.Tasks } fails { Refusal, std.sys.IoError } {
+priv fn run() needs { std.sys.Stdio, std.sys.Env, std.sys.Clock, Disk, Sys, std.os.Libc, std.tasks.Tasks } fails { Refusal, std.sys.IoError } {
     let o = read_options()?
     if o.roots.is_empty() { o.roots.push(std.bytes.Bytes.from_vec(b".")) }
     let plain = o.color == COLOR_NONE || o.color == COLOR_AUTO && (env_path("NO_COLOR") is .Some(_) || !std.sys.Stdio.is_tty(1))
@@ -72,7 +72,8 @@ priv fn run() needs { std.sys.Stdio, std.sys.Env, std.sys.Clock, Sys, std.os.Lib
         if k > 0 && !o.summarize { out.push_byte('\n') }
         let t = trees[k]
         count = count.plus(t.count)
-        let owners = if o.long { Owners.of(t.cols, [], o.level) } else { Owners {} }
+        // Columns are as wide as all entries need, except that `--min-size` leaves out what it hides.
+        let owners = if !o.long { Owners {} } else if o.min_size > 0 { Owners.of(t.cols, t.order, o.level) } else { Owners.of(t.cols, [], o.level) }
         let format = RowFormat.new(t, o, colors, move owners, cut)
         let ids = if o.layout == LAYOUT_FLAT || o.layout == LAYOUT_IFLAT { t.flat_order(o.sort, now, o.threads) } else { [] }
         write_rows(format, t, if ids.is_empty() { t.order.view_of() } else { ids.view_of() }, o.threads, mut out)?
@@ -95,12 +96,12 @@ priv fn terminal_width() -> u64 needs { std.os.Libc } {
 }
 
 /// What to walk below `root`, and what to collect for `o`.
-priv fn plan_walk(o: Opts, root: std.bytes.Bytes, colors: Option<LsColors>) -> WalkPlan needs { std.sys.Env, Sys, std.os.Libc } fails { Refusal } {
+priv fn plan_walk(o: Opts, root: std.bytes.Bytes, colors: Option<LsColors>) -> WalkPlan needs { std.sys.Env, Disk, Sys, std.os.Libc } fails { Refusal } {
     let shown = std.text.from_utf8_lossy(root)
     let path = try { canonical(root)? } catch { std.os.Errno { code } => fail .Failed("$shown: ${errno_message(code)}") }
     let name = path.clone()
     name.push_byte(0)
-    let m = stat_at(std.os.AT_FDCWD, name, true, Fields {}) ?? Meta {}
+    let m = Disk.stat(std.os.AT_FDCWD, name, true, Fields {}) ?? Meta {}
     if m.kind != KIND_DIR { fail .Failed("$shown: Not a directory") }
 
     let plan = WalkPlan {

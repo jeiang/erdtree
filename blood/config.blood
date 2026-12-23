@@ -21,14 +21,14 @@ priv fn candidates() -> Vec<std.bytes.Bytes> needs { std.sys.Env } {
 
 /// The arguments the configuration file stands for, or `.None` without one. With `table` those of that
 /// table are used instead of the ones at the top.
-pub fn config_args(table: Option<str>) -> Option<Vec<std.bytes.Bytes>> needs { std.sys.Env, Sys, std.os.Libc } fails { Refusal } {
+pub fn config_args(table: Option<str>) -> Option<Vec<std.bytes.Bytes>> needs { std.sys.Env, Disk, Sys } fails { Refusal } {
     for path in candidates() {
         let name = path.clone()
         name.push_byte(0)
-        let .Some(m) = stat_at(std.os.AT_FDCWD, name, true, Fields {}) else { continue }
+        let .Some(m) = Disk.stat(std.os.AT_FDCWD, name, true, Fields {}) else { continue }
         if m.kind != KIND_FILE { continue }
         let shown = std.text.from_utf8_lossy(path)
-        let fd = try { open_at(std.os.AT_FDCWD, name, false, true)? } catch {
+        let fd = try { Disk.open(std.os.AT_FDCWD, name, false, true)? } catch {
             std.os.Errno { code } => fail .Failed("The configuration file could not be read: $shown: ${errno_message(code)}"),
         }
         let text = try { std.bytes.to_str(read_all(fd))? } catch {

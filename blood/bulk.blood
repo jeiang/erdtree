@@ -177,12 +177,7 @@ priv fn bulk_body_len(req: AttrList) -> u64 {
     n
 }
 
-priv fn load_stamp(rec: [u8], q: u64) -> Stamp {
-    Stamp { sec: std.bytes.load_u64_le(rec, q).to_i64(), ns: std.bytes.load_u64_le(rec, q + 8).to_u32() }
-}
-
-/// Reads the next entries of the directory open as `fd` into `buf`; zero is its end.
-pub fn bulk_read(fd: i32, req: AttrList, mut buf: [u8]) -> u64 needs { Sys } fails { std.os.Errno } {
+priv fn bulk_read(fd: i32, req: AttrList, mut buf: [u8]) -> u64 needs { Sys } fails { std.os.Errno } {
     let list = req
     loop {
         let n = try {
@@ -195,7 +190,7 @@ pub fn bulk_read(fd: i32, req: AttrList, mut buf: [u8]) -> u64 needs { Sys } fai
 }
 
 /// Whether the file open as `fd` is on an APFS volume, whose bulk reads agree with `lstat`.
-pub fn is_apfs(fd: i32) -> bool needs { Sys } {
+priv fn is_apfs(fd: i32) -> bool needs { Sys } {
     let buf: Vec<u8> = Vec.zeroed_u8(4096)
     if std.os.target() is .MacOs {
         if Sys.fstatfs(fd, mut buf.slice_mut(0, 4096)) != 0 { return false }

@@ -1,0 +1,73 @@
+/// What the tree computes, compared with plain definitions on random disks.
+namespace erd
+
+/// The path of entry `i` with a NUL after each name, so that comparing bytes compares name by name.
+fn path_of(t: Tree, i: u32) -> std.bytes.Bytes {
+    let out = if t.parent[i.to_u64()] == NONE { std.bytes.Bytes.new() } else { path_of(t, t.parent[i.to_u64()]) }
+    out.push_bytes(t.cols.name(i.to_u64()))
+    out.push_byte(0)
+    out
+}
+
+fn is_dir(t: Tree, i: u64) -> bool { t.cols.flags[i] & KIND_MASK == KIND_DIR }
+
+/// Builds the tree of a random disk with `o`.
+fn grow(mut t: std.Tape, o: Opts) -> (Tree, MadeDisk) {
+    let made = draw_disk(mut t, 16)
+    let disk = std.sync.Shared.new_mutex<MadeDisk>(made.clone())
+    let plan = WalkPlan { root: std.bytes.Bytes.from_vec(b"/r"), threads: 1, metric: METRIC_LOGICAL, level: NONE }
+    let tree = provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic, std.sys.Clock = std.tasks.SimClock, Disk = InMemory(disk.share()) } {
+        Tree.build(move walk(plan), o, Stamp { sec: 0, ns: 0 }, .None)
+    }
+    std.sync.Shared.release_mutex(move disk)
+    (move tree, move made)
+}
+
+/// The number of the made-up entry behind entry `i`, which its name ends with.
+fn inode_of(t: Tree, made: MadeDisk, i: u64) -> u64 {
+    for k in 0..made.entries.len() { if std.bytes.of_str(made.entries[k].name).view_of().eq(t.cols.name(i)) { return made.entries[k].inode } }
+    0
+}
+
+test "a directory has the size of the files below it, each inode once at its least path" (seed: u64, mut t: std.Tape) {
+    let (tree, made) = grow(mut t, Opts {})
+    let n = tree.cols.len()
+    let paths: Vec<std.bytes.Bytes> = []
+    let inodes: Vec<u64> = []
+    for i in 0..n {
+        paths.push(path_of(tree, i.to_u32()))
+        inodes.push(inode_of(tree, made, i))
+    }
+    for i in 0..n {
+        if !is_dir(tree, i) { continue }
+        let sum: u64 = 0
+        for k in 0..n {
+            if is_dir(tree, k) || !paths[k].view_of().starts_with(paths[i]) { continue }
+            let first = true
+            for j in 0..n { if !is_dir(tree, j) && inodes[j] == inodes[k] && std.bytes.cmp(paths[j], paths[k]) is .Less { first = false } }
+            if first { sum += tree.cols.size[k] }
+        }
+        // Without anything below it that has a size, neither has the directory.
+        assert (if tree.cols.size[i] == NO_SIZE { 0 } else { tree.cols.size[i] }) == sum
+    }
+}
+
+test "pruning and the least size hide what leads to nothing" (seed: u64, mut t: std.Tape) {
+    let min = t.pick(4) * 700
+    let (tree, _) = grow(mut t, Opts { prune: true, min_size: min })
+    let shown: Vec<bool> = Vec.filled(tree.cols.len(), false)
+    for i in tree.order { shown[i.to_u64()] = true }
+    for i in 1..tree.cols.len() {
+        let own = path_of(tree, i.to_u32())
+        let wanted = false
+        for k in 1..tree.cols.len() {
+            if !path_of(tree, k.to_u32()).view_of().starts_with(own) { continue }
+            let large = min == 0 || tree.cols.size[k] != NO_SIZE && tree.cols.size[k] >= min
+            // A directory only counts with a file below it.
+            let file = false
+            for j in 1..tree.cols.len() { if !is_dir(tree, j) && path_of(tree, j.to_u32()).view_of().starts_with(path_of(tree, k.to_u32())) { file = true } }
+            if large && file { wanted = true }
+        }
+        assert shown[i] == wanted
+    }
+}

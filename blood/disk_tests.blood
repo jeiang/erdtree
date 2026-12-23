@@ -1,0 +1,275 @@
+/// A disk in memory for tests of the walk. It answers in the formats of the system it runs on, and tells
+/// whether descriptors leak or are used after they were closed.
+namespace erd
+
+/// An entry of a made-up disk.
+struct Made {
+    name: str
+    parent: u64 = 0
+    kind: u8 = KIND_FILE
+    size: u64 = 0
+    /// Entries with the same number are hard links.
+    inode: u64 = 0
+    text: str = ""
+    /// The entry a symlink leads to.
+    target: u64 = 0
+    kids: Vec<u64> = []
+}
+
+struct MadeDisk {
+    /// The first one is the root, a directory at `/r`.
+    entries: Vec<Made>
+    /// The entry and the position of each open file. Duplicated descriptors share one.
+    files: Vec<(u64, u64)> = []
+    /// The open file of each descriptor.
+    fds: Vec<Option<u64>> = []
+    open: u64 = 0
+    /// Uses of descriptors that were not open.
+    misused: u64 = 0
+    /// How many descriptors may be open, and how often that was not enough.
+    limit: u64 = 1000
+    refused: u64 = 0
+    /// How many entries one read of a directory returns.
+    chunk: u64 = 1000
+    /// Whether directories can be read in bulk (macOS), and whether they are on APFS.
+    bulk: bool = false
+    apfs: bool = false
+    /// Whether listings leave out the kinds of entries.
+    vague: bool = false
+}
+
+const NO_ENTRY: i32 = 2
+const ACCESS: i32 = 13
+const NOT_A_DIR: i32 = 20
+
+/// The open file of `fd`.
+fn MadeDisk.file(mut d: MadeDisk, fd: i32) -> u64 {
+    let held: Option<u64> = if fd >= 0 && fd.to_u64() < d.fds.len() { d.fds[fd.to_u64()] } else { .None }
+    if held is .None { d.misused += 1 }
+    held ?? 0
+}
+
+fn MadeDisk.child(d: MadeDisk, dir: u64, name: [u8]) -> Option<u64> {
+    for k in d.entries[dir].kids { if std.bytes.of_str(d.entries[k].name).view_of().eq(name) { return .Some(k) } }
+    .None
+}
+
+/// What the symlinks from entry `e` on lead to.
+fn MadeDisk.resolve(d: MadeDisk, e: u64) -> Option<u64> {
+    let at = e
+    for _ in 0..8 {
+        if d.entries[at].kind != KIND_SYMLINK { return .Some(at) }
+        at = d.entries[at].target
+    }
+    .None
+}
+
+/// The entry `name`, which ends in a NUL, of the directory open as `dir`, or the one at that path.
+fn MadeDisk.find(mut d: MadeDisk, dir: i32, name: [u8]) -> Option<u64> {
+    let path = name[0..name.len() - 1]
+    if dir != std.os.AT_FDCWD { return d.child(d.files[d.file(dir)].0, path) }
+    if !path.starts_with(b"/r") { return .None }
+    let e: u64 = 0
+    let at: u64 = 3
+    while at < path.len() {
+        let end = std.bytes.find_byte(path, at, path.len(), '/')
+        let .Some(up) = d.resolve(e) else { return .None }
+        let .Some(next) = d.child(up, path[at..end]) else { return .None }
+        e = next
+        at = end + 1
+    }
+    .Some(e)
+}
+
+/// A new descriptor, or a negated `errno`.
+fn MadeDisk.open(mut d: MadeDisk, dir: i32, name: [u8], directory: bool, follow: bool) -> i32 {
+    let .Some(found) = d.find(dir, name) else { return 0 - NO_ENTRY }
+    if d.entries[found].kind == KIND_SYMLINK && !follow { return 0 - NOT_A_DIR }
+    let .Some(e) = d.resolve(found) else { return 0 - NO_ENTRY }
+    if directory && d.entries[e].kind != KIND_DIR { return 0 - NOT_A_DIR }
+    if d.open >= d.limit {
+        d.refused += 1
+        return 0 - std.os.EMFILE
+    }
+    d.files.push((e, 0))
+    d.add_fd(d.files.len() - 1)
+}
+
+fn MadeDisk.add_fd(mut d: MadeDisk, file: u64) -> i32 {
+    d.open += 1
+    d.fds.push(.Some(file))
+    d.fds.len().to_i32() - 1
+}
+
+fn MadeDisk.close(mut d: MadeDisk, fd: i32) {
+    let _ = d.file(fd)
+    d.fds[fd.to_u64()] = .None
+    d.open -= 1
+}
+
+fn MadeDisk.meta(d: MadeDisk, e: u64) -> Meta {
+    let x = d.entries[e]
+    let links: u32 = 0
+    for y in d.entries { if y.inode == x.inode { links += 1 } }
+    let type_bits: u16 = match x.kind { KIND_DIR => 0x4000, KIND_SYMLINK => 0xa000, _ => 0x8000 }
+    Meta {
+        kind: x.kind, mode: type_bits | 0x1a4, size: x.size, blocks: (x.size + 511) / 512, ino: x.inode + 10, dev: 1,
+        nlink: if x.kind != KIND_DIR { links } else if d.apfs { x.kids.len().to_u32() + 2 } else { 2 },
+    }
+}
+
+fn put(mut buf: [u8], at: u64, n: u64, bytes: u64) { for k in 0..bytes { buf[at + k] = (n >> (8 * k) & 0xff).to_u8() } }
+
+/// The next entries of a directory as the system lists them, in at most `room` bytes.
+fn MadeDisk.list(mut d: MadeDisk, fd: i32, room: u64) -> Vec<u8> {
+    let buf: Vec<u8> = Vec.zeroed_u8(std.num.min(room, d.chunk * 64))
+    let f = d.file(fd)
+    let (e, pos) = d.files[f]
+    let start: u64 = if std.os.linux() { 19 } else { 21 }
+    let filled: u64 = 0
+    for _ in 0..d.chunk {
+        if pos == d.entries[e].kids.len() + 2 { break }
+        let name: str = if pos == 0 { "." } else if pos == 1 { ".." } else { d.entries[d.entries[e].kids[pos - 2]].name.clone() }
+        let kind = if pos < 2 { KIND_DIR } else { d.entries[d.entries[e].kids[pos - 2]].kind }
+        let size = (start + name.len() + 8) / 8 * 8
+        if filled + size > buf.len() { break }
+        // What pads a record is not always zero.
+        for k in 0..size { buf[filled + k] = 0xee }
+        put(mut buf, filled, 7, 8)
+        put(mut buf, filled + 16, size, 2)
+        if !std.os.linux() { put(mut buf, filled + 18, name.len(), 2) }
+        buf[filled + start - 1] = if d.vague { 0 } else if kind == KIND_DIR { 4 } else if kind == KIND_SYMLINK { 10 } else { 8 }
+        for k in 0..name.len() { buf[filled + start + k] = name.byte(k) }
+        buf[filled + start + name.len()] = 0
+        filled += size
+        pos += 1
+    }
+    d.files[f] = (e, pos)
+    buf.truncate(filled)
+    buf
+}
+
+/// Writes a record of `getattrlistbulk` at `at`, and returns where it ends.
+fn bulk_encode(mut buf: [u8], at: u64, req: AttrList, name: [u8], m: Meta, no_xattrs: bool) -> u64 {
+    let q = at + 4
+    let common = req.common & ~CMN_ERROR
+    for part in [common, 0, 0, req.file, req.fork_] {
+        put(mut buf, q, part.to_u64(), 4)
+        q += 4
+    }
+    let name_ref = q
+    q += 8
+    let vtype: u64 = match m.kind { KIND_FILE => 1, KIND_DIR => 2, KIND_SYMLINK => 5, KIND_FIFO => 7, _ => 0 }
+    let fields: Vec<(u64, u64)> = [(vtype, 4)]
+    if common & CMN_CRTIME != 0 { fields.append_copy([(m.created.sec.to_u64(), 8), (m.created.ns.to_u64(), 8)]) }
+    if common & CMN_MODTIME != 0 { fields.append_copy([(m.modified.sec.to_u64(), 8), (m.modified.ns.to_u64(), 8)]) }
+    if common & CMN_ACCTIME != 0 { fields.append_copy([(m.accessed.sec.to_u64(), 8), (m.accessed.ns.to_u64(), 8)]) }
+    if common & CMN_OWNERID != 0 { fields.append_copy([(m.uid.to_u64(), 4), (m.gid.to_u64(), 4)]) }
+    if common & CMN_ACCESSMASK != 0 { fields.push((m.mode.to_u64(), 4)) }
+    fields.append_copy([(0, 4), (m.ino, 8), (m.nlink.to_u64(), 4), (m.blocks * 512, 8), (m.size, 8)])
+    if req.fork_ != 0 { fields.push((if no_xattrs { 2 } else { 0 }, 8)) }
+    for (n, bytes) in fields {
+        put(mut buf, q, n, bytes)
+        q += bytes
+    }
+    put(mut buf, name_ref, q - name_ref, 4)
+    put(mut buf, name_ref + 4, name.len() + 1, 4)
+    for k in 0..name.len() { buf[q + k] = name[k] }
+    q += name.len()
+    // The NUL, and padding to eight bytes.
+    while q == name_ref + 8 || (q - at) % 8 != 0 || buf[q - 1] != 0 {
+        buf[q] = 0
+        q += 1
+    }
+    put(mut buf, at, q - at, 4)
+    q
+}
+
+/// The number of entries read in bulk and their records.
+fn MadeDisk.list_bulk(mut d: MadeDisk, fd: i32, req: AttrList) -> (u64, Vec<u8>) {
+    let buf: Vec<u8> = Vec.zeroed_u8(d.chunk * 256)
+    let f = d.file(fd)
+    let (e, pos) = d.files[f]
+    let at: u64 = 0
+    let n: u64 = 0
+    while n < d.chunk && pos < d.entries[e].kids.len() {
+        let k = d.entries[e].kids[pos]
+        let name = std.bytes.of_str(d.entries[k].name)
+        at = bulk_encode(mut buf, at, req, name, d.meta(k), true)
+        pos += 1
+        n += 1
+    }
+    d.files[f] = (e, pos)
+    buf.truncate(at)
+    (n, move buf)
+}
+
+fn MadeDisk.read(mut d: MadeDisk, fd: i32, room: u64) -> Vec<u8> {
+    let f = d.file(fd)
+    let (e, pos) = d.files[f]
+    let text = std.bytes.of_str(d.entries[e].text)
+    let end = std.num.min(pos + room, text.len())
+    d.files[f] = (e, end)
+    text.view_of()[pos..end].to_vec()
+}
+
+fn copy_to(mut buf: [u8], from: Vec<u8>) -> u64 {
+    for k in 0..from.len() { buf[k] = from[k] }
+    from.len()
+}
+
+/// Lets the walk use `disk`, and other tasks run before each call.
+layer InMemory(move disk: std.sync.Shared<std.sync.Mutex<MadeDisk>>): Disk {
+    fn open(dir: i32, name: [u8], directory: bool, follow: bool) -> i32 fails { std.os.Errno } {
+        std.tasks.fiber_yield()
+        let got = std.sync.Shared.with_mutex<MadeDisk, i32>(disk, |mut d: MadeDisk| -> i32 { d.open(dir, name, directory, follow) })
+        if got < 0 { fail std.os.Errno { code: 0 - got } }
+        got
+    }
+    fn open_long(path: [u8]) -> i32 {
+        let name = path.to_vec()
+        name.push(0)
+        std.sync.Shared.with_mutex<MadeDisk, i32>(disk, |mut d: MadeDisk| -> i32 { std.num.max(d.open(std.os.AT_FDCWD, name, true, true), -1) })
+    }
+    fn close(fd: i32) { std.sync.Shared.with_mutex<MadeDisk, ()>(disk, |mut d: MadeDisk| { d.close(fd) }) }
+    fn dup(fd: i32) -> i32 {
+        std.tasks.fiber_yield()
+        std.sync.Shared.with_mutex<MadeDisk, i32>(disk, |mut d: MadeDisk| -> i32 { if d.open >= d.limit { -1 } else { d.add_fd(d.file(fd)) } })
+    }
+    fn reserve(_n: u64) {}
+    fn stat(dir: i32, name: [u8], follow: bool, _fields: Fields) -> Option<Meta> {
+        std.tasks.fiber_yield()
+        std.sync.Shared.with_mutex<MadeDisk, Option<Meta>>(disk, |mut d: MadeDisk| -> Option<Meta> {
+            let .Some(e) = d.find(dir, name) else { return .None }
+            if !follow { return .Some(d.meta(e)) }
+            match d.resolve(e) { .Some(x) => .Some(d.meta(x)), .None => .None }
+        })
+    }
+    fn stat_fd(fd: i32, _fields: Fields) -> Option<Meta> {
+        std.sync.Shared.with_mutex<MadeDisk, Option<Meta>>(disk, |mut d: MadeDisk| -> Option<Meta> { .Some(d.meta(d.files[d.file(fd)].0)) })
+    }
+    fn list(fd: i32, mut buf: [u8]) -> u64 {
+        std.tasks.fiber_yield()
+        let room = buf.len()
+        copy_to(mut buf, std.sync.Shared.with_mutex<MadeDisk, Vec<u8>>(disk, |mut d: MadeDisk| -> Vec<u8> { d.list(fd, room) }))
+    }
+    fn list_bulk(fd: i32, req: AttrList, mut buf: [u8]) -> u64 fails { std.os.Errno } {
+        std.tasks.fiber_yield()
+        let (allowed, n, records) = std.sync.Shared.with_mutex<MadeDisk, (bool, u64, Vec<u8>)>(disk, |mut d: MadeDisk| -> (bool, u64, Vec<u8>) {
+            let (n, records) = d.list_bulk(fd, req)
+            (d.bulk, n, move records)
+        })
+        if !allowed { fail std.os.Errno { code: ACCESS } }
+        let _ = copy_to(mut buf, records)
+        n
+    }
+    fn bulk_agrees(_fd: i32) -> bool { std.sync.Shared.with_mutex<MadeDisk, bool>(disk, |mut d: MadeDisk| -> bool { d.apfs }) }
+    fn read(fd: i32, mut buf: [u8]) -> i64 fails { std.os.Errno } {
+        let room = buf.len()
+        copy_to(mut buf, std.sync.Shared.with_mutex<MadeDisk, Vec<u8>>(disk, |mut d: MadeDisk| -> Vec<u8> { d.read(fd, room) })).to_i64()
+    }
+    fn read_link(_dir: i32, _name: [u8], mut _buf: [u8]) -> i64 { 0 }
+    fn has_xattrs_at(_dir: i32, _name: [u8]) -> Option<bool> { .Some(false) }
+    fn has_xattrs(_path: [u8]) -> bool { false }
+    fn pause(_micros: u32) { std.tasks.fiber_yield() }
+}
