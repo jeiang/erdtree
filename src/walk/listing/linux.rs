@@ -13,7 +13,8 @@ use crate::{
 };
 use std::{ffi::OsStr, os::unix::ffi::OsStrExt, path::Path, sync::Arc};
 
-/// Directories with at least this many entries are visited in inode order (when that helps).
+/// A listing with at least this many entries, which a part of a directory never has, is visited in
+/// inode order (when that helps).
 const INODE_ORDER_MIN: usize = 10_000;
 
 /// Size of the `getdents64` buffer. Larger buffers only help directories of thousands of
@@ -47,23 +48,30 @@ impl Lister {
         fd::open(path, access, &self.budget)
     }
 
-    /// Reads every entry of `dir` into `listing` with `getdents64`, and notes ignore-relevant
-    /// names in `found`. Entries listed before an I/O error are kept. The metadata of the
-    /// directory and whether its entries are only counted matter on macOS only.
+    /// Adds the entries of `dir` to `listing` with `getdents64`, up to about `part`, and notes
+    /// ignore-relevant names in `found`. Returns whether more may follow, which the next call adds.
+    /// Entries listed before an I/O error are kept. The metadata of the directory and whether its
+    /// entries are only counted matter on macOS only.
+    // The descriptor keeps the position; the other listers keep it in `Opened`.
+    #[allow(clippy::needless_pass_by_ref_mut)]
     pub fn fill(
         &mut self,
         listing: &mut Listing,
-        dir: Opened,
+        dir: &mut Opened,
         _stat: Option<&Stat>,
         _count_only: bool,
+        part: usize,
         found: &mut Found,
-    ) {
+    ) -> bool {
         let buf = &mut self.buf;
         if buf.len() < DIRENT_BUF {
             buf.resize(DIRENT_BUF, 0);
         }
 
         let fd = dir.dir.as_raw_fd();
+        let mut more = false;
+
+        listing.dir = Some(Arc::clone(&dir.dir));
 
         'read: while let Ok(n) = at::getdents(fd, buf) {
             if n == 0 {
@@ -88,6 +96,10 @@ impl Lister {
             if full {
                 break 'read;
             }
+            if listing.len() >= part {
+                more = true;
+                break 'read;
+            }
         }
 
         if listing.ents.len() >= INODE_ORDER_MIN && !at::inode_order_is_useless(fd) {
@@ -96,7 +108,7 @@ impl Lister {
             listing.ents.sort_unstable_by_key(|e| e.ino);
         }
 
-        listing.dir = Some(Arc::new(dir.dir));
+        more
     }
 }
 
@@ -120,8 +132,8 @@ mod test {
         };
         let mut listing = Listing::default();
         let mut found = Found::default();
-        let dir = lister.open(path, &Access::root()).unwrap();
-        lister.fill(&mut listing, dir, None, false, &mut found);
+        let mut dir = lister.open(path, &Access::root()).unwrap();
+        lister.fill(&mut listing, &mut dir, None, false, usize::MAX, &mut found);
         (listing, found)
     }
 

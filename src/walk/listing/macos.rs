@@ -11,12 +11,7 @@ use crate::{
     },
     walk::{Walker, fds::Budget, rules::Found},
 };
-use std::{
-    ffi::OsStr,
-    os::{fd::RawFd, unix::ffi::OsStrExt},
-    path::Path,
-    sync::Arc,
-};
+use std::{ffi::OsStr, os::unix::ffi::OsStrExt, path::Path, sync::Arc};
 
 /// How many files a directory must have listed before they tell how to list its subdirectories;
 /// with fewer, they are listed as the directory was.
@@ -66,19 +61,21 @@ impl Lister {
         fd::open(path, access, &self.budget)
     }
 
-    /// Reads every entry of `dir` into `listing` and notes ignore-relevant names in `found`.
-    /// The entries are read with `getattrlistbulk`, with the metadata of each entry but a
-    /// directory, when the job asked for it, unless they are only counted (`count_only`) or
-    /// workers may share them (by the link count of the directory, from `stat` if given); else
-    /// with `readdir`, names and types only. Entries listed before an I/O error are kept.
+    /// Adds the entries of `dir` to `listing` and notes ignore-relevant names in `found`. The
+    /// entries are read with `getattrlistbulk`, with the metadata of each entry but a directory,
+    /// when the job asked for it, unless they are only counted (`count_only`) or workers may share
+    /// them (by the link count of the directory, from `stat` if given); else with `readdir`, names
+    /// and types only, and then it stops at `part` entries. Returns whether more may follow, which
+    /// the next call adds. Entries listed before an I/O error are kept.
     pub fn fill(
         &mut self,
         listing: &mut Listing,
-        dir: Opened,
+        dir: &mut Opened,
         stat: Option<&Stat>,
         count_only: bool,
+        part: usize,
         found: &mut Found,
-    ) {
+    ) -> bool {
         let fd = dir.dir.as_raw_fd();
 
         // Contents of another file system are only counted, which needs no metadata. Neither is
@@ -92,14 +89,13 @@ impl Lister {
                     .is_some_and(|nlink| nlink >= min)
             })
         };
-        let bulk = dir.bulk && !count_only && !shared();
+        let bulk = dir.names.is_none() && dir.bulk && !count_only && !shared();
 
         listing.bulk = dir.bulk;
-        listing.dir = Some(Arc::new(dir.dir));
+        listing.dir = Some(Arc::clone(&dir.dir));
 
         if !bulk {
-            fill_readdir(listing, fd, found);
-            return;
+            return fill_readdir(listing, dir, part, found);
         }
 
         if self.buf.len() < bulk::BUF_LEN {
@@ -135,25 +131,41 @@ impl Lister {
                 Ok(n) if n > 0 => seen += n,
                 // A directory that can be read but not searched lists with `readdir` only.
                 Err(e) if seen == 0 && e.raw_os_error() == Some(libc::EACCES) => {
-                    fill_readdir(listing, fd, found);
-                    break;
+                    return fill_readdir(listing, dir, part, found);
                 },
                 // Systems before macOS 10.15 do not know the extended flags.
                 Err(_) if seen == 0 && self.req.without_extended_flags() => {},
                 _ => break,
             }
         }
+
+        false
     }
 }
 
-/// Lists the directory open as `fd` with `readdir`: names and types, without metadata.
-fn fill_readdir(listing: &mut Listing, fd: RawFd, found: &mut Found) {
-    at::for_each_readdir(fd, |name, d_type| {
+/// Adds entries of `dir` to `listing` with `readdir`, names and types without metadata, up to
+/// `part` entries. Returns whether more may follow.
+fn fill_readdir(listing: &mut Listing, dir: &mut Opened, part: usize, found: &mut Found) -> bool {
+    if dir.names.is_none() {
+        dir.names = at::Names::new(dir.dir.as_raw_fd());
+    }
+    let Some(names) = &mut dir.names else {
+        return false;
+    };
+
+    while let Some((name, d_type)) = names.read() {
         if name.first() == Some(&b'.') {
             found.note(OsStr::from_bytes(name));
         }
-        listing.push(name, Kind::from_dtype(d_type))
-    });
+        if !listing.push(name, Kind::from_dtype(d_type)) {
+            return false;
+        }
+        if listing.len() >= part {
+            return true;
+        }
+    }
+
+    false
 }
 
 impl Listing {

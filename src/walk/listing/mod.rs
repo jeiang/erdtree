@@ -1,7 +1,8 @@
-//! The entries of one directory, read in one go. Names live in a single arena (each followed by a
-//! NUL, so a name is also a C string), so listing allocates nothing per entry. A worker reuses
-//! its [`Listing`] from directory to directory, and lists with its own [`Lister`], which holds
-//! the buffers and state of the platform's way to read a directory:
+//! The entries of one directory, read in one go or, for a large directory, in parts. Names live in
+//! a single arena (each followed by a NUL, so a name is also a C string), so listing allocates
+//! nothing per entry. A worker reuses its [`Listing`] from directory to directory, and lists with
+//! its own [`Lister`], which holds the buffers and state of the platform's way to read a
+//! directory:
 //! - Linux (`linux`): `getdents64`, entries then stat'ed with `statx` relative to the open
 //!   directory.
 //! - macOS (`macos`): `getattrlistbulk`, which returns the metadata of the entries with their
@@ -32,13 +33,13 @@ mod macos;
 mod other;
 
 #[cfg(fd_walk)]
-pub use fd::{Access, lstat_dir};
+pub use fd::{Access, Opened, lstat_dir};
 #[cfg(target_os = "linux")]
 pub use linux::Lister;
 #[cfg(target_os = "macos")]
 pub use macos::{Lister, Sample};
 #[cfg(not(fd_walk))]
-pub use other::{Access, Lister};
+pub use other::{Access, Lister, Opened};
 
 #[derive(Clone, Copy)]
 struct Ent {
@@ -53,7 +54,7 @@ struct Ent {
     kind: Option<Kind>,
 }
 
-/// The entries of one directory.
+/// The entries of one directory, or of a part of it.
 #[derive(Default)]
 pub struct Listing {
     names: Vec<u8>,

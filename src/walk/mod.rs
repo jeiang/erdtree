@@ -45,7 +45,7 @@ mod listing;
 pub mod rules;
 
 use filter::EntryFilter;
-use listing::{Access, Lister, Listing, Sample};
+use listing::{Access, Lister, Listing, Opened, Sample};
 use rules::{Found, Rules};
 
 /// Identifies a record: the index of the sink that holds it and its index in that sink.
@@ -178,6 +178,9 @@ const READING_SPLIT_BLOCK: usize = 1;
 /// Entries per block that idle workers take over from a directory of [`SPLIT_MIN`] entries.
 const SPLIT_BLOCK: usize = SPLIT_MIN / 8;
 
+/// Entries per part of a directory that other workers visit while it is still being listed.
+const PART: usize = 2 * SPLIT_MIN;
+
 /// Knobs of the walk; tests and walks that read every file change them. The counters are read
 /// only by tests; each increment sits next to far costlier work (handing a block to another
 /// worker, starting a thread).
@@ -187,6 +190,9 @@ pub struct Tuning {
     pub split_min: usize,
     /// Entries per block.
     pub block: usize,
+    /// With several workers, a directory with more entries than this is listed in parts of about
+    /// this many, and other workers visit a part while the next one is listed.
+    pub part: usize,
     /// Number of times a directory was split; for tests.
     pub splits: AtomicUsize,
     /// When workers count as waiting for the file system.
@@ -219,6 +225,7 @@ impl Default for Tuning {
         Self {
             split_min: SPLIT_MIN,
             block: SPLIT_BLOCK,
+            part: PART,
             splits: AtomicUsize::new(0),
             policy: adaptive::Policy::default(),
             grown: AtomicUsize::new(0),
@@ -378,6 +385,15 @@ where
 }
 
 impl Walker {
+    /// How many entries of a directory are listed at once.
+    const fn part(&self) -> usize {
+        if self.max_threads > 1 {
+            self.tuning.part
+        } else {
+            usize::MAX
+        }
+    }
+
     /// Walks the tree, with a sink from `make_sink` per worker. Returns every sink, by worker
     /// index (the index [`NodeRef::sink`] refers to): the root is the first record of the first
     /// sink. `progress` counts kept entries below the root.
@@ -510,6 +526,19 @@ struct Dir {
     id: NodeRef,
     /// Depth of the directory itself.
     depth: usize,
+}
+
+/// A directory that was opened, and listed up to some entry.
+struct Listed {
+    /// The record of the directory.
+    id: NodeRef,
+    listing: Listing,
+    /// Which ignore files the directory has.
+    found: Found,
+    /// Metadata of the directory, if it was read.
+    stat: Option<Stat>,
+    /// The open directory, if more entries may follow those in `listing`.
+    rest: Option<Opened>,
 }
 
 /// An entry the walk kept.
@@ -758,9 +787,16 @@ where
     /// Reads one directory, records its kept entries and queues its subdirectories.
     fn read_dir(&mut self, job: Job) -> Tally {
         let mut tally = Tally::default();
-        let Some((id, listing, found, stat)) = self.open(&job, &mut tally) else {
+        let Some(listed) = self.open(&job, &mut tally) else {
             return tally;
         };
+        let Listed {
+            id,
+            listing,
+            found,
+            stat,
+            mut rest,
+        } = listed;
 
         let rules = job.rules.add_child(
             &job.path,
@@ -769,13 +805,35 @@ where
             stat.as_ref(),
             listing.fd(),
         );
-        let dir = Dir {
+        let mut dir = Dir {
             listing,
             path: job.path,
             rules,
             id,
             depth: job.depth,
         };
+
+        while let Some(opened) = &mut rest {
+            tally += self.hand_over(Dir {
+                listing: mem::take(&mut dir.listing),
+                path: dir.path.clone(),
+                rules: dir.rules.clone(),
+                ..dir
+            });
+
+            let more = self.lister.fill(
+                &mut dir.listing,
+                opened,
+                None,
+                false,
+                self.walker.part(),
+                &mut Found::default(),
+            );
+            tally.listed += dir.listing.unusable;
+            if !more {
+                rest = None;
+            }
+        }
 
         let len = dir.listing.len();
 
@@ -840,6 +898,30 @@ where
         tally
     }
 
+    /// Lets another worker visit the entries of `dir`, a part of a directory, while this one lists
+    /// the next. Visits them itself when a task for every worker is waiting.
+    fn hand_over(&mut self, dir: Dir) -> Tally {
+        let len = dir.listing.len();
+        let dir = Arc::new(dir);
+
+        let waiting = unpoisoned(self.shared.queue.lock()).len();
+        if waiting >= self.run.workers.load(Ordering::Relaxed) {
+            return self.walk_chunk(&dir, 0, len);
+        }
+
+        if self.shared.idle.load(Ordering::Relaxed) == 0 {
+            self.start_helper();
+        }
+
+        self.walker.tuning.splits.fetch_add(1, Ordering::Relaxed);
+        self.give(Task::Chunk(Chunk {
+            dir,
+            lo: 0,
+            hi: len,
+        }));
+        Tally::default()
+    }
+
     /// Queues `task` for an idle worker.
     fn give(&self, task: Task) {
         self.shared.pending.fetch_add(1, Ordering::AcqRel);
@@ -848,18 +930,13 @@ where
     }
 
     /// Opens and lists the directory of `job`, storing its record if that is still to do, and
-    /// counts what it recorded and listed without walking in `tally`. Returns its record,
-    /// listing, which ignore files it has and its metadata, if it was read; `None` when it
-    /// cannot be read or is not walked.
+    /// counts what it recorded and listed without walking in `tally`. `None` when it cannot be
+    /// read or is not walked.
     ///
     /// A directory the parent listed as one but that cannot be looked up (its parent is
     /// readable but not searchable, or it vanished) has no record. It counts as ignored, as an
     /// entry whose metadata cannot be read does.
-    fn open(
-        &mut self,
-        job: &Job,
-        tally: &mut Tally,
-    ) -> Option<(NodeRef, Listing, Found, Option<Stat>)> {
+    fn open(&mut self, job: &Job, tally: &mut Tally) -> Option<Listed> {
         let walker = self.walker;
         let opened = self.lister.open(&job.path, &job.access);
 
@@ -894,7 +971,7 @@ where
             },
         };
 
-        let opened = opened?;
+        let mut opened = opened?;
 
         if foreign && !walker.count_ignored {
             return None;
@@ -903,8 +980,22 @@ where
         let mut listing = mem::take(&mut self.listing);
         let mut found = Found::default();
         listing.clear();
-        self.lister
-            .fill(&mut listing, opened, stat.as_ref(), foreign, &mut found);
+        let mut part = if foreign { usize::MAX } else { walker.part() };
+        let more = loop {
+            let more = self.lister.fill(
+                &mut listing,
+                &mut opened,
+                stat.as_ref(),
+                foreign,
+                part,
+                &mut found,
+            );
+            // The rules need the ignore files before the first entry is visited.
+            if !more || !Found::any_in(&job.path, listing.fd()) {
+                break more;
+            }
+            part = usize::MAX;
+        };
 
         if foreign {
             // Contents of another file system are not walked, only counted.
@@ -914,7 +1005,13 @@ where
         }
 
         tally.listed += listing.unusable;
-        Some((id, listing, found, stat))
+        Some(Listed {
+            id,
+            listing,
+            found,
+            stat,
+            rest: more.then_some(opened),
+        })
     }
 
     /// Stores the record of the directory of `job`, a directory its parent deferred
@@ -1146,7 +1243,7 @@ mod test {
             };
             fs::write(root.join(name), "x".repeat(i % 13)).unwrap();
         }
-        fs::write(root.join(".gitignore"), "file-1*\n").unwrap();
+        fs::write(root.join(".ignore"), "file-1*\nf1?\n").unwrap();
 
         for d in 0..subdirs {
             let sub = root.join(format!("dir-{d}"));
@@ -1250,25 +1347,34 @@ mod test {
 
         let (expected, expected_ignored, splits) = walk(&root, 1, Tuning::splitting(32, 16));
         assert_eq!(splits, 0, "a single worker never splits");
-        assert!(expected.len() > 3500);
+        assert!(expected.len() > 2400);
         assert!(
-            expected_ignored > 400,
+            expected_ignored > 1700,
             "hidden and ignored entries are counted"
         );
 
-        let mut split_somewhere = false;
+        let blocks = || Tuning::splitting(32, 16);
+        // The subdirectories are listed in parts; the root has an ignore file, so it is not.
+        let parts = || Tuning {
+            part: 7,
+            ..Tuning::splitting(1, 16)
+        };
 
-        for _ in 0..20 {
-            let (records, ignored, splits) = walk(&root, 4, Tuning::splitting(32, 16));
-            assert_eq!(records, expected);
-            assert_eq!(ignored, expected_ignored);
-            split_somewhere |= splits > 0;
+        for tuning in [&blocks as &dyn Fn() -> Tuning, &parts] {
+            let mut split_somewhere = false;
+
+            for _ in 0..20 {
+                let (records, ignored, splits) = walk(&root, 4, tuning());
+                assert_eq!(records, expected);
+                assert_eq!(ignored, expected_ignored);
+                split_somewhere |= splits > 0;
+            }
+
+            assert!(
+                split_somewhere,
+                "idle workers took over parts of a directory"
+            );
         }
-
-        assert!(
-            split_somewhere,
-            "idle workers took over parts of a directory"
-        );
 
         // With a threshold above every directory size, nothing is split.
         let (records, ignored, splits) = walk(&root, 4, Tuning::splitting(usize::MAX, 16));

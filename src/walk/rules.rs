@@ -138,6 +138,13 @@ impl Found {
         has_jj_dir: true,
     };
 
+    /// Whether the directory `dir` has any of the names that [`Found::note`] notes.
+    pub fn any_in(dir: &Path, fd: OpenDir) -> bool {
+        [".ignore", ".gitignore", ".git", ".jj"]
+            .iter()
+            .any(|name| kind_in(dir, fd, name).is_some())
+    }
+
     pub fn note(&mut self, name: &OsStr) {
         match name.as_encoded_bytes() {
             b".ignore" => self.has_ignore = true,
