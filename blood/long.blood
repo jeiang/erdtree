@@ -54,27 +54,30 @@ pub fn LongMemory.new() -> LongMemory { LongMemory {} }
 @inline
 priv fn owner_key(uid: u32, gid: u32) -> u64 { uid.to_u64() << 32 | gid.to_u64() }
 
-/// Resolves the owners of the entries `alive` (all of them if it is empty) down to `level`.
-pub fn Owners.of(c: Cols, alive: [bool], level: u32) -> Owners needs { Sys } {
+/// Resolves the owners of the entries `shown`, or if it is empty of all down to `level`.
+pub fn Owners.of(c: Cols, shown: [u32], level: u32) -> Owners needs { Sys } {
     let o = Owners { names: [("-", "-")] }
-    let last = NONE.to_u64()
-    for i in 0..c.uid.len() {
-        if c.depth[i] > level || alive.len() > 0 && !alive[i] { continue }
-        let key = owner_key(c.uid[i], c.gid[i])
-        if key == last || o.index.contains(key) { continue }
-        last = key
-        let user = user_name(c.uid[i])
-        let group = group_name(c.gid[i])
-        if user is .Some(u) && group is .Some(g) {
-            o.index.insert(key, o.names.len().to_u32())
-            o.user_width = std.num.max(o.user_width, u.len())
-            o.group_width = std.num.max(o.group_width, g.len())
-            o.names.push((u.clone(), g.clone()))
-        } else {
-            o.index.insert(key, 0)
-        }
+    if shown.len() > 0 {
+        for i in shown { o.add(c.uid[i.to_u64()], c.gid[i.to_u64()]) }
+    } else {
+        for i in 0..c.uid.len() { if c.depth[i] <= level { o.add(c.uid[i], c.gid[i]) } }
     }
     o
+}
+
+priv fn Owners.add(mut o: Owners, uid: u32, gid: u32) needs { Sys } {
+    let key = owner_key(uid, gid)
+    if o.index.contains(key) { return }
+    let user = user_name(uid)
+    let group = group_name(gid)
+    if user is .Some(u) && group is .Some(g) {
+        o.index.insert(key, o.names.len().to_u32())
+        o.user_width = std.num.max(o.user_width, u.len())
+        o.group_width = std.num.max(o.group_width, g.len())
+        o.names.push((u.clone(), g.clone()))
+    } else {
+        o.index.insert(key, 0)
+    }
 }
 
 pub fn Long.new(o: Opts, w: Widths, color: bool, move owners: Owners) -> Long {

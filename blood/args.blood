@@ -285,6 +285,7 @@ priv fn to_depth(n: u64) -> u32 { if n >= NONE.to_u64() { NONE } else { n.to_u32
 /// The options that the arguments `g`, merged with the configuration, select.
 pub fn Opts.from_given(move g: Given, default_threads: u64) -> Opts fails { Refusal } {
     check_relations(g)?
+    if g.has("completions") { fail .Failed("--completions is not part of the Blood port; the Rust build has it") }
     let sort = g.number("sort", 4)
     let o = Opts {
         color: match g.number("color", 1) { 0 => COLOR_NONE, 1 => COLOR_AUTO, _ => COLOR_FORCE },
