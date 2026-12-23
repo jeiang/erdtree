@@ -1,10 +1,10 @@
 /// The columns of the long view: inode, permissions, link count, owner, group and time.
 namespace erd
 
-/// Seconds over which one UTC offset is reused, and how many such spans are remembered. No zone
-/// changes its offset twice within an hour.
-priv const SPAN: i64 = 3600
-priv const SPANS: u64 = 256
+/// Seconds over which one UTC offset is reused, and how many such spans are remembered. No zone of the
+/// time zone database changes its offset twice within six days.
+priv const SPAN: i64 = 4 * 86400
+priv const SPANS: u64 = 1024
 /// An offset that changes within its span is looked up every time.
 priv const VARIES: i64 = 0x7fff_ffff_ffff_ffff
 

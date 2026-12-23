@@ -6,9 +6,8 @@ namespace erd
 
 /// Size of the buffer one read of a directory fills.
 priv const LIST_BYTES: u64 = 65536
-/// The walk starts with one worker, and gets the others once it has read this many directories and
-/// has work to share.
-priv const SOLO_DIRS: u64 = 8
+/// Nanoseconds the first worker walks alone: a walk done by then would not gain from starting others.
+priv const SOLO_NS: u64 = 150_000
 /// Directories with this many entries are read name by name (macOS), as those can be shared between
 /// workers, unlike a bulk read.
 priv const SHARE_MIN: u64 = 8192
@@ -171,13 +170,14 @@ priv fn Buffers.new() -> Buffers {
 
 /// Walks `plan.root` and returns the columns of each worker; the root is the first entry of the
 /// first. Empty when the root cannot be read.
-pub fn walk(plan: WalkPlan) -> Vec<Cols> needs { Sys, std.os.Libc, std.tasks.Tasks } {
+pub fn walk(plan: WalkPlan) -> Vec<Cols> needs { Sys, std.os.Libc, std.sys.Clock, std.tasks.Tasks } {
+    let started = std.sys.Clock.now()
     let w = Worker { sink: 0 }
     let bufs = Buffers.new()
     if !start(plan, mut w, mut bufs) { return [] }
 
     loop {
-        if plan.threads > 1 && (w.large is .Some(_) || w.counting is .Some(_) || w.dirs >= SOLO_DIRS && w.subs.len() > 1) { break }
+        if plan.threads > 1 && (w.large is .Some(_) || w.counting is .Some(_) || w.subs.len() > 1 && std.sys.Clock.now() - started >= SOLO_NS) { break }
         if w.large is .Some(big) { read_large(plan, mut w, mut bufs, big, |_l: std.bytes.Bytes, _c: std.os.DirCursor, _d: Dir, _w: Worker| -> bool { false }) }
         if w.counting is .Some((dir, mark)) { count_files(plan, mut w, mut bufs, dir, mark, |_f: [u8], _d: Dir, _w: Worker| -> bool { false }) }
         if w.frames.is_empty() { break }
@@ -783,7 +783,7 @@ priv fn Worker.record(
         w.cols.nlink.push(m.nlink)
         w.cols.uid.push(m.uid)
         w.cols.gid.push(m.gid)
-        if depth <= plan.level && w.xattrs(dir, name, depth) { flags |= HAS_XATTRS }
+        if depth <= plan.level && !m.no_xattrs && w.xattrs(dir, name, depth) { flags |= HAS_XATTRS }
     }
     w.cols.flags.push(flags)
     index
@@ -836,7 +836,8 @@ priv fn Worker.record_target(mut w: Worker, dir: i32, cname: [u8], node: u32) ne
     w.cols.links.push(LinkAt { node, start, end: w.cols.targets.len().to_u32() })
 }
 
-/// Whether the entry `name` of the current directory, at `depth`, has extended attributes.
+/// Whether the entry `name` of the current directory, at `depth`, has extended attributes. The path
+/// may lead to it already: that of the root and of an opened directory does, and `skips` leaves it so.
 priv fn Worker.xattrs(mut w: Worker, dir: i32, name: [u8], depth: u32) -> bool needs { Sys } {
     let len = w.path.len()
     if depth > 0 && dir >= 0 && !w.path.view_of().ends_with(name) {

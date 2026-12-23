@@ -80,10 +80,24 @@ priv fn whole_characters(part: [u8]) -> u64 {
 priv fn is_space(b: u8) -> bool { b == ' ' || b.wrapping_sub(9) < 5 }
 
 /// Counts the words that start in `text`.
+@overflow(wrap)
 priv fn Counter.add_ascii_words(mut c: Counter, text: [u8]) {
-    let inside = c.inside
+    let blank = std.simd.u8x32.splat(' ')
+    let nine = std.simd.u8x32.splat(9)
+    let five = std.simd.u8x32.splat(5)
+    // A bit for each of 32 bytes: whether it is white space, and whether the one before it is.
+    let before: u32 = if c.inside { 0 } else { 1 }
     let n: u64 = 0
-    for b in text {
+    let at: u64 = 0
+    while at + 32 <= text.len() {
+        let v = std.simd.u8x32.load(text, at)
+        let spaces = ((v == blank) | (v - nine < five)).bitmask()
+        n += (~spaces & (spaces << 1 | before)).popcount().to_u64()
+        before = spaces >> 31
+        at += 32
+    }
+    let inside = before == 0
+    for b in text[at..] {
         let word = !is_space(b)
         if word && !inside { n += 1 }
         inside = word

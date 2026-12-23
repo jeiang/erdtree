@@ -102,7 +102,9 @@ impl Erd {
         let empty = home.join("empty-gitconfig");
         fs::write(&empty, "").unwrap();
 
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_erd"));
+        // `ERD_BIN` runs the suite against another build, such as that of `blood/`.
+        let bin = std::env::var_os("ERD_BIN").unwrap_or_else(|| env!("CARGO_BIN_EXE_erd").into());
+        let mut cmd = Command::new(bin);
         cmd.env_remove("NO_COLOR")
             .env_remove("LS_COLORS")
             .env_remove("ERDTREE_TOML_PATH")

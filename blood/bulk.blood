@@ -50,6 +50,11 @@ priv const CMN_RETURNED: u32 = 0x8000_0000
 priv const FILE_LINKCOUNT: u32 = 0x1
 priv const FILE_ALLOCSIZE: u32 = 0x4
 priv const FILE_DATALENGTH: u32 = 0x200
+/// Asked for in place of an attribute of the resource fork, which `FSOPT_ATTR_CMN_EXTENDED` allows.
+priv const EXT_FLAGS: u32 = 0x200
+priv const FSOPT_ATTR_CMN_EXTENDED: u64 = 0x20
+/// In the extended flags: no extended attributes. APFS leaves it out for some files without any.
+priv const EF_NO_XATTRS: u64 = 0x2
 
 /// A data vault: `lstat` of it fails without an entitlement, a bulk read reports it.
 priv const UF_DATAVAULT: u32 = 0x80
@@ -65,7 +70,7 @@ pub fn bulk_request(fields: Fields) -> AttrList {
     if fields.created { common |= CMN_CRTIME }
     AttrList {
         bitmapcount: 5, reserved: 0, common, vol: 0, dir: 0,
-        file: FILE_LINKCOUNT | FILE_ALLOCSIZE | FILE_DATALENGTH, fork_: 0,
+        file: FILE_LINKCOUNT | FILE_ALLOCSIZE | FILE_DATALENGTH, fork_: if fields.xattrs { EXT_FLAGS } else { 0 },
     }
 }
 
@@ -95,6 +100,7 @@ pub fn bulk_decode(raw: [u8], at: u64, req: AttrList, dev: u64, mut e: BulkEntry
     let rec = raw[at..end]
     let common = std.bytes.load_u32_le(rec, 4)
     let file = std.bytes.load_u32_le(rec, 16)
+    let extended = std.bytes.load_u32_le(rec, 20)
     let q: u64 = 24
 
     // Only a record whose attributes could not be read has an error, and it holds just the name.
@@ -153,6 +159,8 @@ pub fn bulk_decode(raw: [u8], at: u64, req: AttrList, dev: u64, mut e: BulkEntry
     m.nlink = std.num.min(std.bytes.load_u32_le(rec, q + 12), 0xffff)
     m.blocks = (std.bytes.load_u64_le(rec, q + 16) + (BLOCK_BYTES - 1)) / BLOCK_BYTES
     m.size = std.bytes.load_u64_le(rec, q + 24)
+    // The attributes of a symlink are those of its target.
+    if extended & EXT_FLAGS != 0 && size - q >= 40 { m.no_xattrs = e.kind != KIND_SYMLINK && std.bytes.load_u64_le(rec, q + 32) & EF_NO_XATTRS != 0 }
     e.known = flags & UF_DATAVAULT == 0
     e.meta = m
     end
@@ -178,7 +186,7 @@ pub fn bulk_read(fd: i32, req: AttrList, mut buf: [u8]) -> u64 needs { Sys } fai
     let list = req
     loop {
         let n = try {
-            if std.os.target() is .MacOs { Sys.getattrlistbulk(fd, mut list, mut buf, 0)? } else { 0 }
+            if std.os.target() is .MacOs { Sys.getattrlistbulk(fd, mut list, mut buf, if req.fork_ != 0 { FSOPT_ATTR_CMN_EXTENDED } else { 0 })? } else { 0 }
         } catch {
             std.os.Errno { code } => if code == std.os.EINTR { continue } else { fail std.os.Errno { code } },
         }

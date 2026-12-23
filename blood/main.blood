@@ -3,6 +3,7 @@ namespace erd
 
 pub fn main() -> u8 {
     provide { std.sys.Host, std.os.Libc, Sys, std.tasks.Tasks = std.tasks.PoolTasks } {
+        ignore_sigpipe()
         try {
             run()?
             0
@@ -110,6 +111,7 @@ priv fn plan_walk(o: Opts, root: std.bytes.Bytes, colors: Option<LsColors>) -> W
             modified: o.sort.by == BY_MODIFIED || o.long && o.time == BY_MODIFIED,
             accessed: o.sort.by == BY_ACCESSED || o.long && o.time == BY_ACCESSED,
             created: o.sort.by == BY_CREATED || o.long && o.time == BY_CREATED,
+            xattrs: o.long,
         },
         colors: colors.clone(),
     }

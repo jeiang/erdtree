@@ -28,6 +28,8 @@ pub struct Fields {
     pub modified: bool = false
     pub accessed: bool = false
     pub created: bool = false
+    /// Whether there are extended attributes, as far as a directory tells.
+    pub xattrs: bool = false
 }
 
 /// Seconds since the epoch, rounded down, and the nanoseconds after them.
@@ -41,6 +43,8 @@ pub struct Stamp {
 @derive(Copy)
 pub struct Meta {
     pub kind: u8 = KIND_OTHER
+    /// Whether it is certain that there are no extended attributes.
+    pub no_xattrs: bool = false
     pub mode: u16 = 0
     pub nlink: u32 = 1
     pub uid: u32 = 0
@@ -119,7 +123,10 @@ pub shareable extern service Sys {
     fn read(fd: i32, mut buf: [u8]) -> i64 fails { std.os.Errno } = "read";
     fn close(fd: i32) -> i32 = "close";
     fn usleep(micros: u32) -> i32 = "usleep";
-    fn realpath(@ptr path: [u8], @ptr mut out: [u8]) -> u64 = "realpath";
+    fn signal(number: i32, handler: u64) -> u64 = "signal";
+    // The plain `realpath` of macOS is an old one that takes ten times as long.
+    @target(os: "macos") fn realpath_mac(@ptr path: [u8], @ptr mut out: [u8]) -> u64 = "realpath$$DARWIN_EXTSN";
+    @target(os: "linux") fn realpath_linux(@ptr path: [u8], @ptr mut out: [u8]) -> u64 = "realpath";
     fn errno_text(code: i32) -> std.ffi.CStr = "strerror";
     fn getpwuid(uid: u32) -> u64 = "getpwuid";
     fn getgrgid(gid: u32) -> u64 = "getgrgid";
@@ -181,7 +188,8 @@ pub fn canonical(path: [u8]) -> std.bytes.Bytes needs { Sys, std.os.Libc } fails
     let from = std.bytes.Bytes.from_vec(path.to_vec())
     from.push_byte(0)
     let out = std.bytes.Bytes.zeroed(4097)
-    if Sys.realpath(from, mut out.slice_mut(0, 4097)) == 0 {
+    let found = if std.os.target() is .MacOs { Sys.realpath_mac(from, mut out.slice_mut(0, 4097)) } else { Sys.realpath_linux(from, mut out.slice_mut(0, 4097)) }
+    if found == 0 {
         // Looking the path up fails in the same way, and tells why.
         let st = std.sys.zero_stat()
         let _ = Sys.fstatat(std.os.AT_FDCWD, from, mut st, 0)?
@@ -190,6 +198,9 @@ pub fn canonical(path: [u8]) -> std.bytes.Bytes needs { Sys, std.os.Libc } fails
     out.truncate(std.bytes.find_byte(out, 0, out.len(), 0))
     out
 }
+
+/// Makes writing to a closed pipe fail instead of killing the process.
+pub fn ignore_sigpipe() needs { Sys } { let _ = Sys.signal(13, 1) }
 
 /// What went wrong, for a message.
 pub fn errno_message(code: i32) -> str needs { Sys } { "${Sys.errno_text(code).to_str() ?? "Unknown error"} (os error $code)" }

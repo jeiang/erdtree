@@ -12,12 +12,12 @@ pub enum Refusal {
 priv struct Spec {
     pub long: str
     /// Its short form, or 0.
-    pub short: u8
-    pub kind: u8
+    pub short: u8 = 0
+    pub kind: u8 = K_FLAG
     /// The name of its value in messages.
-    pub value: str
-    /// The values it takes, for `K_CHOICE`; a `|` starts an alias of the one before.
-    pub choices: [str; 12]
+    pub value: str = ""
+    /// The values it takes, for `K_CHOICE`, separated by spaces; a `|` starts an alias of the one before.
+    pub choices: str = ""
 }
 
 priv const K_FLAG: u8 = 0
@@ -28,61 +28,51 @@ priv const K_CHOICE: u8 = 4
 /// Text that may be given several times.
 priv const K_TEXTS: u8 = 5
 
-priv const NO_CHOICES: [str; 12] = ["", "", "", "", "", "", "", "", "", "", "", ""]
-
-priv fn flag(long: str, short: u8) -> Spec { Spec { long: long.clone(), short, kind: K_FLAG, value: "", choices: NO_CHOICES } }
-
-priv fn valued(long: str, short: u8, kind: u8, value: str) -> Spec { Spec { long: long.clone(), short, kind, value: value.clone(), choices: NO_CHOICES } }
-
-priv fn choice(long: str, short: u8, value: str, move choices: [str; 12]) -> Spec { Spec { long: long.clone(), short, kind: K_CHOICE, value: value.clone(), choices } }
-
 /// Every option, in the order the help lists them.
-priv fn specs() -> Vec<Spec> {
-    [
-        valued("config", 'c', K_TEXT, "CONFIG"),
-        choice("color", 'C', "COLOR", ["none", "auto", "force", "", "", "", "", "", "", "", "", ""]),
-        choice("disk-usage", 'd', "DISK_USAGE", ["logical", "physical", "line", "word", "block", "", "", "", "", "", "", ""]),
-        flag("follow", 'f'),
-        flag("classify", 'F'),
-        flag("human", 'H'),
-        flag("no-ignore", 'i'),
-        flag("icons", 'I'),
-        flag("long", 'l'),
-        flag("group", 0),
-        flag("ino", 0),
-        flag("nlink", 0),
-        flag("octal", 0),
-        choice("time", 0, "TIME", ["create", "access|atime", "mod|mtime", "", "", "", "", "", "", "", "", ""]),
-        choice("time-format", 0, "TIME_FORMAT", ["iso", "iso-strict", "short", "default", "", "", "", "", "", "", "", ""]),
-        valued("level", 'L', K_NUMBER, "NUM"),
-        valued("traversal-depth", 0, K_NUMBER, "NUM"),
-        valued("pattern", 'p', K_TEXT, "PATTERN"),
-        flag("glob", 0),
-        flag("iglob", 0),
-        choice("file-type", 't', "FILE_TYPE", ["file", "dir", "link", "", "", "", "", "", "", "", "", ""]),
-        valued("min-size", 0, K_SIZE, "SIZE"),
-        flag("prune", 'P'),
-        choice("sort", 's', "SORT", ["name", "rname", "nameci", "rnameci", "size", "rsize", "access|atime", "raccess|ratime", "create", "rcreate", "mod|mtime", "rmod|rmtime"]),
-        choice("dir-order", 0, "DIR_ORDER", ["none", "first", "last", "", "", "", "", "", "", "", "", ""]),
-        valued("threads", 'T', K_NUMBER, "THREADS"),
-        choice("unit", 'u', "UNIT", ["bin", "si", "", "", "", "", "", "", "", "", "", ""]),
-        flag("one-file-system", 'x'),
-        choice("layout", 'y', "LAYOUT", ["regular", "inverted", "flat", "iflat", "", "", "", "", "", "", "", ""]),
-        flag("hidden", '.'),
-        valued("exclude", 0, K_TEXTS, "GLOB"),
-        valued("include", 0, K_TEXTS, "GLOB"),
-        flag("no-git", 0),
-        choice("completions", 0, "COMPLETIONS", ["bash", "elvish", "fish", "powershell", "zsh", "", "", "", "", "", "", ""]),
-        flag("dirs-only", 0),
-        flag("no-config", 0),
-        flag("no-progress", 0),
-        flag("no-report", 0),
-        flag("report-ignored", 0),
-        flag("summarize", 0),
-        flag("suppress-size", 0),
-        flag("truncate", 0),
-    ]
-}
+priv const SPECS: [Spec; 42] = [
+    Spec { long: "config", short: 'c', kind: K_TEXT, value: "CONFIG" },
+    Spec { long: "color", short: 'C', kind: K_CHOICE, value: "COLOR", choices: "none auto force" },
+    Spec { long: "disk-usage", short: 'd', kind: K_CHOICE, value: "DISK_USAGE", choices: "logical physical line word block" },
+    Spec { long: "follow", short: 'f' },
+    Spec { long: "classify", short: 'F' },
+    Spec { long: "human", short: 'H' },
+    Spec { long: "no-ignore", short: 'i' },
+    Spec { long: "icons", short: 'I' },
+    Spec { long: "long", short: 'l' },
+    Spec { long: "group" },
+    Spec { long: "ino" },
+    Spec { long: "nlink" },
+    Spec { long: "octal" },
+    Spec { long: "time", kind: K_CHOICE, value: "TIME", choices: "create access|atime mod|mtime" },
+    Spec { long: "time-format", kind: K_CHOICE, value: "TIME_FORMAT", choices: "iso iso-strict short default" },
+    Spec { long: "level", short: 'L', kind: K_NUMBER, value: "NUM" },
+    Spec { long: "traversal-depth", kind: K_NUMBER, value: "NUM" },
+    Spec { long: "pattern", short: 'p', kind: K_TEXT, value: "PATTERN" },
+    Spec { long: "glob" },
+    Spec { long: "iglob" },
+    Spec { long: "file-type", short: 't', kind: K_CHOICE, value: "FILE_TYPE", choices: "file dir link" },
+    Spec { long: "min-size", kind: K_SIZE, value: "SIZE" },
+    Spec { long: "prune", short: 'P' },
+    Spec { long: "sort", short: 's', kind: K_CHOICE, value: "SORT", choices: "name rname nameci rnameci size rsize access|atime raccess|ratime create rcreate mod|mtime rmod|rmtime" },
+    Spec { long: "dir-order", kind: K_CHOICE, value: "DIR_ORDER", choices: "none first last" },
+    Spec { long: "threads", short: 'T', kind: K_NUMBER, value: "THREADS" },
+    Spec { long: "unit", short: 'u', kind: K_CHOICE, value: "UNIT", choices: "bin si" },
+    Spec { long: "one-file-system", short: 'x' },
+    Spec { long: "layout", short: 'y', kind: K_CHOICE, value: "LAYOUT", choices: "regular inverted flat iflat" },
+    Spec { long: "hidden", short: '.' },
+    Spec { long: "exclude", kind: K_TEXTS, value: "GLOB" },
+    Spec { long: "include", kind: K_TEXTS, value: "GLOB" },
+    Spec { long: "no-git" },
+    Spec { long: "completions", kind: K_CHOICE, value: "COMPLETIONS", choices: "bash elvish fish powershell zsh" },
+    Spec { long: "dirs-only" },
+    Spec { long: "no-config" },
+    Spec { long: "no-progress" },
+    Spec { long: "no-report" },
+    Spec { long: "report-ignored" },
+    Spec { long: "summarize" },
+    Spec { long: "suppress-size" },
+    Spec { long: "truncate" },
+]
 
 /// The arguments that were given: a text for each option, empty for a flag. A choice is the position
 /// of its value.
@@ -108,10 +98,10 @@ priv fn Spec.shown(s: Spec) -> str { if s.kind == K_FLAG { "--${s.long}" } else 
 
 priv fn Spec.choices_text(s: Spec) -> str {
     let out = "\n  [possible values: "
-    for k in 0..12 {
-        if s.choices[k].is_empty() { break }
+    let names = s.choices.split(" ")
+    for k in 0..names.len() {
         if k > 0 { out.push(", ") }
-        out.push(first_name(s.choices[k]))
+        out.push(first_name(names[k]))
     }
     out.push("]")
     out
@@ -127,7 +117,6 @@ priv fn invalid(s: Spec, value: str, why: str) -> Refusal { .Usage("error: inval
 
 /// Parses `args`; a later value of an option replaces an earlier one.
 pub fn parse_args(args: Vec<std.bytes.Bytes>) -> Given fails { Refusal } {
-    let table = specs()
     let g = Given {}
     let i: u64 = 0
     while i < args.len() {
@@ -149,13 +138,13 @@ pub fn parse_args(args: Vec<std.bytes.Bytes>) -> Given fails { Refusal } {
             let name = std.text.from_utf8_lossy(arg[2..eq])
             if name == "help" { fail .Shown(HELP) }
             if name == "version" { fail .Shown("erdtree 4.0.0\n") }
-            let .Some(k) = table.find_index({ s => s.long == name }) else { fail unexpected("--$name") }
+            let .Some(k) = SPECS.find_index({ s => s.long == name }) else { fail unexpected("--$name") }
             if eq < arg.len() {
-                g.take(table[k], .Some(arg[eq + 1..]), true)?
-            } else if table[k].kind == K_FLAG {
-                g.take(table[k], .None, false)?
+                g.take(SPECS[k], .Some(arg[eq + 1..]), true)?
+            } else if SPECS[k].kind == K_FLAG {
+                g.take(SPECS[k], .None, false)?
             } else {
-                i = g.take_next(table[k], args, i)?
+                i = g.take_next(SPECS[k], args, i)?
             }
             continue
         }
@@ -165,18 +154,18 @@ pub fn parse_args(args: Vec<std.bytes.Bytes>) -> Given fails { Refusal } {
             at += 1
             if short == 'h' { fail .Shown(SHORT_HELP) }
             if short == 'V' { fail .Shown("erdtree 4.0.0\n") }
-            let .Some(k) = table.find_index({ s => s.short == short && short != 0 }) else {
+            let .Some(k) = SPECS.find_index({ s => s.short == short && short != 0 }) else {
                 let rest = std.text.from_utf8_lossy(arg[at - 1..])
                 fail unexpected("-${char_text(std.text.decode_char(rest, 0).c + 0)}")
             }
-            if table[k].kind == K_FLAG {
-                g.take(table[k], .None, false)?
+            if SPECS[k].kind == K_FLAG {
+                g.take(SPECS[k], .None, false)?
             } else {
                 if at < arg.len() {
                     if arg[at] == '=' { at += 1 }
-                    g.take(table[k], .Some(arg[at..]), true)?
+                    g.take(SPECS[k], .Some(arg[at..]), true)?
                 } else {
-                    i = g.take_next(table[k], args, i)?
+                    i = g.take_next(SPECS[k], args, i)?
                 }
                 break
             }
@@ -219,7 +208,8 @@ priv fn Given.take(mut g: Given, s: Spec, value: Option<[u8]>, joined: bool) fai
         K_SIZE => { let _ = try { parse_size(text)? } catch { BadSize { why } => fail invalid(s, text, ": $why") } },
         K_CHOICE => {
             let found: Option<u64> = .None
-            for k in 0..12 { if !s.choices[k].is_empty() && s.choices[k].split("|").contains(text) { found = .Some(k) } }
+            let names = s.choices.split(" ")
+            for k in 0..names.len() { if names[k].split("|").contains(text) { found = .Some(k) } }
             if text.is_empty() { fail .Usage("error: a value is required for '${s.shown()}' but none was supplied${s.choices_text()}$TRY_HELP") }
             let .Some(k) = found else { fail invalid(s, text, s.choices_text()) }
             kept = "$k"
@@ -263,10 +253,9 @@ pub fn parse_size(input: str) -> (u64, bool) fails { BadSize } {
 
 /// Checks which options go together.
 priv fn check_relations(g: Given) fails { Refusal } {
-    let table = specs()
     for (a, b) in [("glob", "iglob"), ("min-size", "suppress-size"), ("report-ignored", "pattern")] {
         if !g.has(a) || !g.has(b) { continue }
-        let (first, second) = (shown_name(table, a), shown_name(table, b))
+        let (first, second) = (shown_name(a), shown_name(b))
         let with_pattern = if a == "glob" && g.has("pattern") { " --pattern <PATTERN>" } else { "" }
         fail .Usage("error: the argument '$first' cannot be used with '$second'\n\nUsage: erd $first$with_pattern [DIR]...$TRY_HELP")
     }
@@ -277,9 +266,11 @@ priv fn check_relations(g: Given) fails { Refusal } {
         ("file-type", "pattern"), ("no-git", "hidden"),
     ] {
         if !g.has(a) || g.has(b) { continue }
-        let name = shown_name(table, b)
+        // As with `clap`, an option that another one rules out is not required.
+        if b == "pattern" && g.has("report-ignored") { continue }
+        let name = shown_name(b)
         if !missing.contains(name) { missing.push(name) }
-        given.push(shown_name(table, a))
+        given.push(shown_name(a))
     }
     if missing.is_empty() { return }
     let list = ""
@@ -287,7 +278,7 @@ priv fn check_relations(g: Given) fails { Refusal } {
     fail .Usage("error: the following required arguments were not provided:$list\n\nUsage: erd ${std.text.join(missing, " ")} ${std.text.join(given, " ")} [DIR]...$TRY_HELP")
 }
 
-priv fn shown_name(table: Vec<Spec>, long: str) -> str { match table.find_index({ s => s.long == long }) { .Some(k) => table[k].shown(), .None => "" } }
+priv fn shown_name(long: str) -> str { match SPECS.find_index({ s => s.long == long }) { .Some(k) => SPECS[k].shown(), .None => "" } }
 
 priv fn to_depth(n: u64) -> u32 { if n >= NONE.to_u64() { NONE } else { n.to_u32() } }
 
