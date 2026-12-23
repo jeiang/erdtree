@@ -1,0 +1,81 @@
+/// The configuration file: a table of options, or one of its named tables.
+namespace erd
+
+/// The names of a configuration file in an `erdtree` directory, by precedence.
+priv const NAMES: [str; 3] = [".erdtree.toml", "erdtree.toml", "config.toml"]
+
+/// Where a configuration file may be, by precedence.
+priv fn candidates() -> Vec<std.bytes.Bytes> needs { std.sys.Env } {
+    let out: Vec<std.bytes.Bytes> = []
+    if std.os.env_bytes("ERDTREE_TOML_PATH") is .Some(p) { out.push(p.clone()) }
+    if std.os.env_bytes("XDG_CONFIG_HOME") is .Some(p) {
+        for name in NAMES { out.push(join_path(p, "erdtree/$name")) }
+        out.push(join_path(p, ".erdtree.toml"))
+    }
+    if std.os.env_bytes("HOME") is .Some(p) {
+        for name in NAMES { out.push(join_path(p, ".config/erdtree/$name")) }
+        out.push(join_path(p, ".erdtree.toml"))
+    }
+    out
+}
+
+/// The arguments the configuration file stands for, or `.None` without one. With `table` those of that
+/// table are used instead of the ones at the top.
+pub fn config_args(table: Option<str>) -> Option<Vec<std.bytes.Bytes>> needs { std.sys.Env, Sys, std.os.Libc } fails { Refusal } {
+    for path in candidates() {
+        let name = path.clone()
+        name.push_byte(0)
+        let .Some(m) = stat_at(std.os.AT_FDCWD, name, true, Fields {}) else { continue }
+        if m.kind != KIND_FILE { continue }
+        let shown = std.text.from_utf8_lossy(path)
+        let fd = try { open_at(std.os.AT_FDCWD, name, false, true)? } catch {
+            std.os.Errno { code } => fail .Failed("The configuration file could not be read: $shown: ${errno_message(code)}"),
+        }
+        let text = try { std.bytes.to_str(read_all(fd))? } catch {
+            std.Malformed { .. } => fail .Failed("The configuration file could not be read: $shown: stream did not contain valid UTF-8"),
+        }
+        let doc = try { toml.parse(text)? } catch {
+            toml.Error { line, col, msg, .. } => fail .Failed("The configuration file is improperly formatted: $shown: line $line, column $col: $msg"),
+        }
+        return .Some(table_args(doc, table)?)
+    }
+    .None
+}
+
+priv fn table_args(doc: toml.Value, table: Option<str>) -> Vec<std.bytes.Bytes> fails { Refusal } {
+    let out: Vec<std.bytes.Bytes> = []
+    let from = match table {
+        .None => doc.clone(),
+        .Some(name) => match doc.get(name) {
+            .Some(v) => if v is toml.Value.Table { .. } { v } else { fail .Failed("Named table '$name' was not found in '.erdtree.toml'") },
+            .None => fail .Failed("Named table '$name' was not found in '.erdtree.toml'"),
+        },
+    }
+    let toml.Value.Table { entries } = from else { return out }
+    for e in entries {
+        // Other tables are for `--config`.
+        if e.value is toml.Value.Table { .. } && table is .None { continue }
+        let key = "--${e.key.replace("_", "-")}"
+        match e.value {
+            toml.Value.Bool { v } => if v { out.push(bytes_of(key)) },
+            toml.Value.Str { v } => {
+                out.push(bytes_of(key))
+                out.push(bytes_of(v))
+            },
+            toml.Value.Int { v } => {
+                if v < 0 { fail .Failed("'${e.key}' is required to be a pointer-sized unsigned integer type") }
+                out.push(bytes_of(key))
+                out.push(bytes_of("$v"))
+            },
+            toml.Value.Array { items } => for item in items {
+                let toml.Value.Str { v } = item else { fail .Failed("'${e.key}' has a type that is invalid") }
+                out.push(bytes_of(key))
+                out.push(bytes_of(v))
+            },
+            _ => fail .Failed("'${e.key}' has a type that is invalid"),
+        }
+    }
+    out
+}
+
+priv fn bytes_of(s: str) -> std.bytes.Bytes { std.bytes.Bytes.from_vec(std.bytes.of_str(s)) }

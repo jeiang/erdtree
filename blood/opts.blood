@@ -1,0 +1,84 @@
+/// The options of a run, after the command line and the configuration file are merged.
+namespace erd
+
+pub const COLOR_AUTO: u8 = 0
+pub const COLOR_NONE: u8 = 1
+pub const COLOR_FORCE: u8 = 2
+
+pub const LAYOUT_REGULAR: u8 = 0
+pub const LAYOUT_INVERTED: u8 = 1
+pub const LAYOUT_FLAT: u8 = 2
+pub const LAYOUT_IFLAT: u8 = 3
+
+pub const BY_NAME: u8 = 0
+pub const BY_NAME_CI: u8 = 1
+pub const BY_SIZE: u8 = 2
+pub const BY_ACCESSED: u8 = 3
+pub const BY_CREATED: u8 = 4
+pub const BY_MODIFIED: u8 = 5
+
+pub const DIRS_ANYWHERE: u8 = 0
+/// After files in the sorted lists.
+pub const DIRS_AFTER: u8 = 1
+/// Before files in the sorted lists.
+pub const DIRS_BEFORE: u8 = 2
+
+pub const TIME_ISO: u8 = 0
+pub const TIME_ISO_STRICT: u8 = 1
+pub const TIME_SHORT: u8 = 2
+pub const TIME_DEFAULT: u8 = 3
+
+/// A sort of the lists of children, in the order the inverted and iflat layouts print them from top
+/// to bottom.
+@derive(Copy)
+pub struct Sort {
+    pub by: u8 = BY_SIZE
+    pub descending: bool = true
+    pub dirs: u8 = DIRS_ANYWHERE
+}
+
+pub struct Opts {
+    pub roots: Vec<std.bytes.Bytes> = []
+    pub color: u8 = COLOR_AUTO
+    pub metric: u8 = METRIC_PHYSICAL
+    pub follow: bool = false
+    pub classify: bool = false
+    pub human: bool = false
+    pub no_ignore: bool = false
+    pub icons: bool = false
+    pub long: bool = false
+    pub group: bool = false
+    pub ino: bool = false
+    pub nlink: bool = false
+    pub octal: bool = false
+    /// Which timestamp the long view shows, as one of the `BY_` constants.
+    pub time: u8 = BY_MODIFIED
+    pub time_format: u8 = TIME_DEFAULT
+    /// The deepest entries shown; `NONE` without a limit.
+    pub level: u32 = NONE
+    /// The deepest entries walked.
+    pub traversal_depth: u32 = NONE
+    pub pattern: Option<str> = .None
+    pub glob: bool = false
+    pub iglob: bool = false
+    pub file_type: u8 = KIND_FILE
+    /// Entries smaller than this are hidden; 0 hides none.
+    pub min_size: u64 = 0
+    pub prune: bool = false
+    pub sort: Sort = Sort {}
+    pub threads: u64 = 1
+    pub si: bool = false
+    pub same_fs: bool = false
+    pub layout: u8 = LAYOUT_REGULAR
+    pub hidden: bool = false
+    pub exclude: Vec<str> = []
+    pub include: Vec<str> = []
+    pub no_git: bool = false
+    pub dirs_only: bool = false
+    pub no_progress: bool = false
+    pub no_report: bool = false
+    pub report_ignored: bool = false
+    pub summarize: bool = false
+    pub suppress_size: bool = false
+    pub truncate: bool = false
+}

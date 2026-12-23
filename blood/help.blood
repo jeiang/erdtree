@@ -1,0 +1,269 @@
+/// The text of `--help` and `-h`, as the Rust version prints it.
+namespace erd
+
+pub const HELP: str = r#"erdtree (erd) is a cross-platform, multi-threaded, and general purpose filesystem and disk usage utility.
+
+Usage: erd [OPTIONS] [DIR]...
+
+Arguments:
+  [DIR]...
+          Directories to traverse, each shown as its own tree; defaults to current working directory
+
+Options:
+  -c, --config <CONFIG>
+          Use configuration of named table rather than the top-level table in .erdtree.toml
+
+  -C, --color <COLOR>
+          Mode of coloring output
+
+          Possible values:
+          - none:  Print plainly without ANSI escapes
+          - auto:  Attempt to colorize output
+          - force: Turn on colorization always
+          
+          [default: auto]
+
+  -d, --disk-usage <DISK_USAGE>
+          Which metric sizes are shown in
+
+          Possible values:
+          - logical:  How many bytes does a file contain
+          - physical: How many actual bytes on disk, taking into account blocks, sparse files, and compression
+          - line:     How many total lines a file contains
+          - word:     How many total words a file contains
+          - block:    How many blocks are allocated to store the file
+          
+          [default: physical]
+
+  -f, --follow
+          Follow symlinks
+
+  -F, --classify
+          Append an indicator to entry names: / directory, @ symlink, * executable, | FIFO, = socket
+
+  -H, --human
+          Print disk usage in human-readable format
+
+  -i, --no-ignore
+          Do not respect .gitignore files
+
+  -I, --icons
+          Display file icons
+
+  -l, --long
+          Show extended metadata and attributes
+
+      --group
+          Show file's groups
+
+      --ino
+          Show each file's ino
+
+      --nlink
+          Show the total number of hardlinks to the underlying inode
+
+      --octal
+          Show permissions in numeric octal format instead of symbolic
+
+      --time <TIME>
+          Which kind of timestamp to use; modified by default
+
+          Possible values:
+          - create: Time created
+          - access: Time last accessed (alias: atime)
+          - mod:    Time last modified (alias: mtime)
+
+      --time-format <TIME_FORMAT>
+          Which format to use for the timestamp; default by default
+
+          Possible values:
+          - iso:        Timestamp formatted following the iso8601, with slight differences and the time-zone omitted
+          - iso-strict: Timestamp formatted following the exact iso8601 specifications
+          - short:      Timestamp only shows date without time in YYYY-MM-DD format
+          - default:    Timestamp is shown in DD MMM HH:MM YY format
+
+  -L, --level <NUM>
+          Maximum depth to display
+
+      --traversal-depth <NUM>
+          Limit the depth of the filesystem walk; directory sizes and file counts then only include traversed entries, unlike '--level' which only limits what is displayed
+
+  -p, --pattern <PATTERN>
+          Regular expression (or glob if '--glob' or '--iglob' is used) used to match files
+
+      --glob
+          Enables glob based searching
+
+      --iglob
+          Enables case-insensitive glob based searching
+
+  -t, --file-type <FILE_TYPE>
+          Restrict regex or glob search to a particular file-type
+
+          Possible values:
+          - file: A regular file
+          - dir:  A directory
+          - link: A symlink
+
+      --min-size <SIZE>
+          Hide entries smaller than SIZE in the active disk-usage metric (for directories, their total size); parent directories of shown entries stay. Totals and the summary file count still cover everything traversed. SIZE is an integer with an optional unit: B, KB, MB, GB, TB, PB (powers of 1000) or KiB, MiB, GiB, TiB, PiB (powers of 1024), case-insensitive; units are only valid with byte sizes ('--disk-usage logical|physical')
+
+  -P, --prune
+          Remove empty directories from output
+
+  -s, --sort <SORT>
+          How to sort entries; orders read outward from the root: bottom to top in the 'regular' and 'flat' layouts, top to bottom in 'inverted' and 'iflat'
+
+          Possible values:
+          - name:    File name in lexicographical order
+          - rname:   File name in reversed lexicographical order
+          - nameci:  File name in case-insensitive lexicographical order
+          - rnameci: File name in reversed case-insensitive lexicographical order
+          - size:    Size, largest first
+          - rsize:   Size, smallest first
+          - access:  Last access time, newest first
+          - raccess: Last access time, oldest first
+          - create:  Creation time, newest first
+          - rcreate: Creation time, oldest first
+          - mod:     Last modification time, newest first
+          - rmod:    Last modification time, oldest first
+          
+          [default: size]
+
+      --dir-order <DIR_ORDER>
+          Sort directories before or after all other file types
+
+          Possible values:
+          - none:  Directories are ordered as if they were regular nodes
+          - first: Directories above files in the regular and flat layouts, below files in the inverted and iflat layouts
+          - last:  Directories below files in the regular and flat layouts, above files in the inverted and iflat layouts
+          
+          [default: none]
+
+  -T, --threads <THREADS>
+          Number of threads to use; defaults to the number of available CPU cores (performance cores on macOS), as does 0; on Linux, without this option the walk adds threads while it waits on the file system
+
+  -u, --unit <UNIT>
+          Report disk usage in binary or SI units
+
+          Possible values:
+          - bin: Displays disk usage using binary prefixes
+          - si:  Displays disk usage using SI prefixes
+          
+          [default: bin]
+
+  -x, --one-file-system
+          Prevent traversal into directories that are on different filesystems
+
+  -y, --layout <LAYOUT>
+          Which kind of layout to use when rendering the output
+
+          Possible values:
+          - regular:  Outputs the tree with the root node at the bottom of the output
+          - inverted: Outputs the tree with the root node at the top of the output
+          - flat:     Outputs a flat layout using paths rather than an ASCII tree
+          - iflat:    Outputs an inverted flat layout with the root at the top of the output
+          
+          [default: regular]
+
+  -., --hidden
+          Show hidden files
+
+      --exclude <GLOB>
+          Exclude entries matching a gitignore-style glob (matched relative to the root); excluded directories are not descended into and do not count towards sizes. Can be repeated
+
+      --include <GLOB>
+          Show hidden entries matching a gitignore-style glob (matched relative to the root) without '--hidden'; hidden entries inside a hidden directory need that directory included too. Does not show gitignored entries ('--no-ignore' does). Can be repeated
+
+      --no-git
+          Disable traversal of .git directory when traversing hidden files
+
+      --completions <COMPLETIONS>
+          Print completions for a given shell to stdout
+          
+          [possible values: bash, elvish, fish, powershell, zsh]
+
+      --dirs-only
+          Only print directories
+
+      --no-config
+          Don't read configuration file
+
+      --no-progress
+          Hides the progress indicator
+
+      --no-report
+          Omit the directory and file count summary from output
+
+      --report-ignored
+          Add the number of entries skipped by hidden, gitignore, '--exclude' and '--no-git' rules to the summary; an ignored directory counts once
+
+      --summarize
+          Print only one line per root with its total disk usage, like 'du -s'; overrides '--level'
+
+      --suppress-size
+          Omit disk usage from output
+
+      --truncate
+          Truncate output to fit terminal emulator window
+
+  -h, --help
+          Print help (see a summary with '-h')
+
+  -V, --version
+          Print version
+"#
+
+pub const SHORT_HELP: str = r#"erdtree (erd) is a cross-platform, multi-threaded, and general purpose filesystem and disk usage utility.
+
+Usage: erd [OPTIONS] [DIR]...
+
+Arguments:
+  [DIR]...  Directories to traverse, each shown as its own tree; defaults to current working directory
+
+Options:
+  -c, --config <CONFIG>            Use configuration of named table rather than the top-level table in .erdtree.toml
+  -C, --color <COLOR>              Mode of coloring output [default: auto] [possible values: none, auto, force]
+  -d, --disk-usage <DISK_USAGE>    Which metric sizes are shown in [default: physical] [possible values: logical, physical, line, word, block]
+  -f, --follow                     Follow symlinks
+  -F, --classify                   Append an indicator to entry names: / directory, @ symlink, * executable, | FIFO, = socket
+  -H, --human                      Print disk usage in human-readable format
+  -i, --no-ignore                  Do not respect .gitignore files
+  -I, --icons                      Display file icons
+  -l, --long                       Show extended metadata and attributes
+      --group                      Show file's groups
+      --ino                        Show each file's ino
+      --nlink                      Show the total number of hardlinks to the underlying inode
+      --octal                      Show permissions in numeric octal format instead of symbolic
+      --time <TIME>                Which kind of timestamp to use; modified by default [possible values: create, access, mod]
+      --time-format <TIME_FORMAT>  Which format to use for the timestamp; default by default [possible values: iso, iso-strict, short, default]
+  -L, --level <NUM>                Maximum depth to display
+      --traversal-depth <NUM>      Limit the depth of the filesystem walk; directory sizes and file counts then only include traversed entries, unlike '--level' which only limits what is displayed
+  -p, --pattern <PATTERN>          Regular expression (or glob if '--glob' or '--iglob' is used) used to match files
+      --glob                       Enables glob based searching
+      --iglob                      Enables case-insensitive glob based searching
+  -t, --file-type <FILE_TYPE>      Restrict regex or glob search to a particular file-type [possible values: file, dir, link]
+      --min-size <SIZE>            Hide entries smaller than SIZE in the active disk-usage metric (for directories, their total size); parent directories of shown entries stay. Totals and the summary file count still cover everything traversed. SIZE is an integer with an optional unit: B, KB, MB, GB, TB, PB (powers of 1000) or KiB, MiB, GiB, TiB, PiB (powers of 1024), case-insensitive; units are only valid with byte sizes ('--disk-usage logical|physical')
+  -P, --prune                      Remove empty directories from output
+  -s, --sort <SORT>                How to sort entries; orders read outward from the root: bottom to top in the 'regular' and 'flat' layouts, top to bottom in 'inverted' and 'iflat' [default: size] [possible values: name, rname, nameci, rnameci, size, rsize, access, raccess, create, rcreate, mod, rmod]
+      --dir-order <DIR_ORDER>      Sort directories before or after all other file types [default: none] [possible values: none, first, last]
+  -T, --threads <THREADS>          Number of threads to use; defaults to the number of available CPU cores (performance cores on macOS), as does 0; on Linux, without this option the walk adds threads while it waits on the file system
+  -u, --unit <UNIT>                Report disk usage in binary or SI units [default: bin] [possible values: bin, si]
+  -x, --one-file-system            Prevent traversal into directories that are on different filesystems
+  -y, --layout <LAYOUT>            Which kind of layout to use when rendering the output [default: regular] [possible values: regular, inverted, flat, iflat]
+  -., --hidden                     Show hidden files
+      --exclude <GLOB>             Exclude entries matching a gitignore-style glob (matched relative to the root); excluded directories are not descended into and do not count towards sizes. Can be repeated
+      --include <GLOB>             Show hidden entries matching a gitignore-style glob (matched relative to the root) without '--hidden'; hidden entries inside a hidden directory need that directory included too. Does not show gitignored entries ('--no-ignore' does). Can be repeated
+      --no-git                     Disable traversal of .git directory when traversing hidden files
+      --completions <COMPLETIONS>  Print completions for a given shell to stdout [possible values: bash, elvish, fish, powershell, zsh]
+      --dirs-only                  Only print directories
+      --no-config                  Don't read configuration file
+      --no-progress                Hides the progress indicator
+      --no-report                  Omit the directory and file count summary from output
+      --report-ignored             Add the number of entries skipped by hidden, gitignore, '--exclude' and '--no-git' rules to the summary; an ignored directory counts once
+      --summarize                  Print only one line per root with its total disk usage, like 'du -s'; overrides '--level'
+      --suppress-size              Omit disk usage from output
+      --truncate                   Truncate output to fit terminal emulator window
+  -h, --help                       Print help (see more with '--help')
+  -V, --version                    Print version
+"#

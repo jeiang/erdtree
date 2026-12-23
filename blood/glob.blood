@@ -1,0 +1,588 @@
+/// Gitignore globs, with the semantics of the `globset` and `ignore` crates: bytes are matched, not
+/// characters, `*` and `?` do not match `/`, and a line without a slash matches at any depth.
+///
+/// Ignore files come from the trees that are walked, so matching is linear: a glob is compiled to
+/// steps, and a step that forks runs at most once per position of the name.
+namespace erd
+
+/// Why a glob does not parse.
+pub struct BadGlob {
+    pub why: str
+}
+
+/// What a rule decides about an entry.
+pub const NO_RULE: u8 = 0
+pub const IGNORED: u8 = 1
+pub const KEPT: u8 = 2
+
+priv const NO_CHAR: u32 = 0xffff_ffff
+/// Alternates nested deeper than this are refused.
+priv const MAX_NESTING: u64 = 100
+
+// Tokens of a glob, as `globset` parses it. Alternates are flat: `{a,b}` is OPEN a OR b CLOSE.
+priv const T_LIT: u8 = 0
+/// `?`
+priv const T_ANY: u8 = 1
+/// `*`
+priv const T_STAR: u8 = 2
+/// `**/` at the start: nothing, or anything that ends in `/`.
+priv const T_PREFIX: u8 = 3
+/// `/**` at the end: `/` and anything.
+priv const T_SUFFIX: u8 = 4
+/// `/**/` in the middle: `/`, or anything between two.
+priv const T_MIDDLE: u8 = 5
+priv const T_CLASS: u8 = 6
+priv const T_OPEN: u8 = 7
+priv const T_OR: u8 = 8
+priv const T_CLOSE: u8 = 9
+
+@derive(Copy)
+priv struct Tok {
+    pub kind: u8
+    /// The character of T_LIT, the class of T_CLASS.
+    pub arg: u32 = 0
+}
+
+// Steps of a compiled glob.
+priv const S_BYTE: u8 = 0
+priv const S_NOT_SLASH: u8 = 1
+priv const S_ANY: u8 = 2
+priv const S_CLASS: u8 = 3
+/// Goes on with the next step, and later with step `to`.
+priv const S_FORK: u8 = 4
+priv const S_JUMP: u8 = 5
+priv const S_END: u8 = 6
+
+@derive(Copy)
+pub struct Step {
+    pub op: u8
+    pub byte: u8 = 0
+    pub to: u32 = 0
+}
+
+// How a rule matches.
+/// The whole name is `text`.
+priv const P_NAME: u8 = 0
+/// The name ends in `text`, a dot and an extension.
+priv const P_EXT: u8 = 1
+/// The whole path is `text`.
+priv const P_PATH: u8 = 2
+/// Steps, against the name.
+priv const P_NAME_STEPS: u8 = 3
+/// Steps, against the path.
+priv const P_PATH_STEPS: u8 = 4
+
+/// The `first` and `last` of a rule that any byte may start or end.
+priv const ANY_BYTE: u16 = 0x100
+
+/// One line of an ignore file.
+@derive(Copy)
+pub struct Rule {
+    pub kind: u8
+    /// `!`: keeps what it matches.
+    pub keep: bool
+    /// A trailing `/`: matches directories only.
+    pub only_dir: bool
+    /// The first and last byte of everything it matches.
+    pub first: u16 = ANY_BYTE
+    pub last: u16 = ANY_BYTE
+    /// Its bytes in `text`, or its steps in `steps`.
+    pub at: u32
+    pub len: u32
+}
+
+/// The rules of one ignore file, in order: the last one that matches decides.
+pub struct Globs {
+    pub rules: Vec<Rule> = []
+    pub text: std.bytes.Bytes = std.bytes.Bytes.new()
+    pub steps: Vec<Step> = []
+    pub classes: Vec<[u64; 4]> = []
+    /// The number of rules without `!`.
+    pub ignores: u64 = 0
+    pub fold_case: bool = false
+    /// Whether a `[` that is never closed is a refused glob, and not a literal.
+    pub strict_class: bool = false
+}
+
+/// Memory for matching, reused from entry to entry.
+pub struct GlobMemory {
+    stack: Vec<(u32, u32)> = []
+    seen: Vec<u64> = []
+}
+
+pub fn Globs.new() -> Globs { Globs {} }
+
+pub fn GlobMemory.new() -> GlobMemory { GlobMemory {} }
+
+pub fn Globs.is_empty(g: Globs) -> bool { g.rules.is_empty() }
+
+@inline
+priv fn class_has(set: [u64; 4], b: u8) -> bool { (set[(b >> 6).to_u64()] >> (b & 63).to_u64()) & 1 == 1 }
+
+priv struct GlobParser {
+    pub src: str
+    pub at: u64 = 0
+    pub prev: u32 = NO_CHAR
+    pub cur: u32 = NO_CHAR
+    pub toks: Vec<Tok> = []
+    /// Where the current branch of each open group starts, outermost first.
+    pub branches: Vec<u64> = []
+    /// Set once a `[` is never closed: every later `[` is a literal too.
+    pub no_class: bool = false
+}
+
+priv fn GlobParser.peek(p: GlobParser) -> u32 {
+    if p.at >= p.src.len() { NO_CHAR } else { std.text.decode_char(p.src, p.at).c + 0 }
+}
+
+priv fn GlobParser.bump(mut p: GlobParser) -> u32 {
+    p.prev = p.cur
+    if p.at >= p.src.len() {
+        p.cur = NO_CHAR
+    } else {
+        let d = std.text.decode_char(p.src, p.at)
+        p.cur = d.c + 0
+        p.at += d.len
+    }
+    p.cur
+}
+
+priv fn GlobParser.push(mut p: GlobParser, kind: u8, arg: u32) { p.toks.push(Tok { kind, arg }) }
+
+priv fn parse_glob(mut p: GlobParser, mut g: Globs) fails { BadGlob } {
+    loop {
+        let c = p.bump()
+        match c {
+            NO_CHAR => break,
+            '?' => p.push(T_ANY, 0),
+            '*' => parse_star(mut p),
+            '[' if !p.no_class => parse_class(mut p, mut g)?,
+            '{' => {
+                if p.branches.len() == MAX_NESTING { fail BadGlob { why: "too many nested alternate groups" } }
+                p.push(T_OPEN, 0)
+                p.branches.push(p.toks.len())
+            },
+            '}' => {
+                if !(p.branches.try_pop() is .Some(_)) {
+                    fail BadGlob { why: "unopened alternate group; missing '{' (maybe escape '}' with '[}]'?)" }
+                }
+                p.push(T_CLOSE, 0)
+            },
+            ',' if !p.branches.is_empty() => {
+                p.push(T_OR, 0)
+                let top = p.branches.len() - 1
+                p.branches[top] = p.toks.len()
+            },
+            '\\' => {
+                let escaped = p.bump()
+                if escaped == NO_CHAR { fail BadGlob { why: "dangling '\\'" } }
+                p.push(T_LIT, escaped)
+            },
+            _ => p.push(T_LIT, c),
+        }
+    }
+    if !p.branches.is_empty() {
+        fail BadGlob { why: "unclosed alternate group; missing '}' (maybe escape '{' with '[{]'?)" }
+    }
+}
+
+priv fn parse_star(mut p: GlobParser) {
+    let prev = p.prev
+    if p.peek() != '*' {
+        p.push(T_STAR, 0)
+        return
+    }
+    let _ = p.bump()
+    let grouped = !p.branches.is_empty()
+    let start = if grouped { p.branches[p.branches.len() - 1] } else { 0 }
+    let next = p.peek()
+
+    if p.toks.len() == start {
+        if next == NO_CHAR || next == '/' {
+            p.push(T_PREFIX, 0)
+            let _ = p.bump()
+        } else {
+            p.push(T_STAR, 0)
+        }
+        return
+    }
+    // Two stars that are not a whole path component are one star.
+    if prev != '/' && !(grouped && (prev == ',' || prev == '{')) {
+        p.push(T_STAR, 0)
+        return
+    }
+    let ends = next == NO_CHAR || grouped && (next == ',' || next == '}')
+    if !ends && next != '/' {
+        p.push(T_STAR, 0)
+        return
+    }
+    if !(grouped && ends) { let _ = p.bump() }
+    // The component swallows the slash before it, unless that belongs to another `**`.
+    let top = p.toks.len() - 1
+    let before = p.toks[top].kind
+    if before != T_PREFIX && before != T_SUFFIX { p.toks[top] = Tok { kind: if ends { T_SUFFIX } else { T_MIDDLE } } }
+}
+
+priv fn parse_class(mut p: GlobParser, mut g: Globs) fails { BadGlob } {
+    let (at, prev, cur) = (p.at, p.prev, p.cur)
+    let ranges: Vec<(u32, u32)> = []
+    let in_range = false
+    let next = p.peek()
+    let negated = next == '!' || next == '^'
+    if negated { let _ = p.bump() }
+
+    loop {
+        let c = p.bump()
+        if c == NO_CHAR {
+            if g.strict_class { fail BadGlob { why: "unclosed character class; missing ']'" } }
+            p.at = at
+            p.prev = prev
+            p.cur = cur
+            p.no_class = true
+            p.push(T_LIT, '[')
+            return
+        }
+        let n = ranges.len()
+        if c == ']' && n > 0 { break }
+        if c == '-' && n > 0 && !in_range {
+            in_range = true
+        } else if in_range {
+            // It moves the end of the last range, even one that has an end already.
+            let from = ranges[n - 1].0
+            if c < from { fail BadGlob { why: "invalid range; '${char_text(from)}' > '${char_text(c)}'" } }
+            ranges[n - 1] = (from, c)
+            in_range = false
+        } else {
+            ranges.push((c, c))
+        }
+    }
+    let set: [u64; 4] = [0; 4]
+    for (from, to) in ranges { class_add_range(mut set, from, to) }
+    if in_range { class_add_range(mut set, '-', '-') }
+    if g.fold_case { class_fold(mut set) }
+    if negated { for i in 0..4 { set[i] = ~set[i] } }
+    p.push(T_CLASS, g.classes.len().to_u32())
+    g.classes.push(set)
+}
+
+priv fn char_text(c: u32) -> str {
+    let b = std.bytes.Bytes.new()
+    let _ = b.push_scalar(c)
+    b.into_str_lossy()
+}
+
+/// Adds the characters `from` to `to`. A class is a set of bytes: each byte of a longer character
+/// counts, and a range runs from the last byte of its start to the first byte of its end.
+priv fn class_add_range(mut set: [u64; 4], from: u32, to: u32) {
+    let a = std.bytes.Bytes.new()
+    let _ = a.push_scalar(from)
+    let b = std.bytes.Bytes.new()
+    let _ = b.push_scalar(to)
+    for i in 0..a.len() { class_add(mut set, a.byte(i)) }
+    for i in 0..b.len() { class_add(mut set, b.byte(i)) }
+    if from != to {
+        for x in a.byte(a.len() - 1)..=b.byte(0) { class_add(mut set, x) }
+    }
+}
+
+priv fn class_add(mut set: [u64; 4], b: u8) { set[(b >> 6).to_u64()] |= 1 << (b & 63).to_u64() }
+
+/// Adds the other case of every ASCII letter in the set.
+priv fn class_fold(mut set: [u64; 4]) {
+    let letters: u64 = 0x07ff_fffe
+    let low = set[1] & letters
+    let high = (set[1] >> 32) & letters
+    set[1] |= (low << 32) | high
+}
+
+/// Compiles the tokens from `i` up to the end of their branch, and returns where that is.
+priv fn compile_branch(toks: [Tok], from: u64, mut g: Globs) -> u64 {
+    let i = from
+    while i < toks.len() {
+        let t = toks[i]
+        match t.kind {
+            T_LIT => push_char(mut g, t.arg),
+            T_ANY => g.steps.push(Step { op: S_NOT_SLASH }),
+            T_STAR => push_loop(mut g, S_NOT_SLASH),
+            T_PREFIX => push_dirs(mut g),
+            T_SUFFIX => {
+                g.steps.push(Step { op: S_BYTE, byte: '/' })
+                push_loop(mut g, S_ANY)
+            },
+            T_MIDDLE => {
+                g.steps.push(Step { op: S_BYTE, byte: '/' })
+                push_dirs(mut g)
+            },
+            T_CLASS => g.steps.push(Step { op: S_CLASS, to: t.arg }),
+            T_OPEN => {
+                i = compile_group(toks, i + 1, mut g)
+                continue
+            },
+            _ => return i,
+        }
+        i += 1
+    }
+    i
+}
+
+/// Compiles the branches of a group from `i` on, and returns where the tokens after it start. A
+/// branch that matches only the empty text does not count, as in `globset`.
+priv fn compile_group(toks: [Tok], from: u64, mut g: Globs) -> u64 {
+    let i = from
+    let exits: Vec<u64> = []
+    let fork: Option<u64> = .None
+    loop {
+        let start = g.steps.len()
+        g.steps.push(Step { op: S_FORK })
+        let end = compile_branch(toks, i, mut g)
+        if g.steps.len() == start + 1 {
+            g.steps.truncate(start)
+        } else {
+            exits.push(g.steps.len())
+            g.steps.push(Step { op: S_JUMP })
+            g.steps[start].to = g.steps.len().to_u32()
+            fork = .Some(start)
+        }
+        i = end + 1
+        if toks[end].kind == T_CLOSE { break }
+    }
+    // The last branch that counts has no other after it.
+    if fork is .Some(at) { g.steps[at] = Step { op: S_JUMP, to: (at + 1).to_u32() } }
+    let next = g.steps.len().to_u32()
+    for e in exits { g.steps[e].to = next }
+    i
+}
+
+priv fn push_char(mut g: Globs, c: u32) {
+    if g.fold_case && c < 128 && std.text.is_ascii_alpha(c.to_u8()) {
+        let set: [u64; 4] = [0; 4]
+        class_add(mut set, c.to_u8())
+        class_fold(mut set)
+        g.steps.push(Step { op: S_CLASS, to: g.classes.len().to_u32() })
+        g.classes.push(set)
+        return
+    }
+    let b = std.bytes.Bytes.new()
+    let _ = b.push_scalar(c)
+    for i in 0..b.len() { g.steps.push(Step { op: S_BYTE, byte: b.byte(i) }) }
+}
+
+/// Any number of `op`, trying to go on before each.
+priv fn push_loop(mut g: Globs, op: u8) {
+    let at = g.steps.len().to_u32()
+    g.steps.push(Step { op: S_JUMP, to: at + 2 })
+    g.steps.push(Step { op })
+    g.steps.push(Step { op: S_FORK, to: at + 1 })
+}
+
+/// Nothing, or anything that ends in `/`.
+priv fn push_dirs(mut g: Globs) {
+    let at = g.steps.len().to_u32()
+    g.steps.push(Step { op: S_JUMP, to: at + 5 })
+    g.steps.push(Step { op: S_ANY })
+    g.steps.push(Step { op: S_FORK, to: at + 1 })
+    g.steps.push(Step { op: S_BYTE, byte: '/' })
+    g.steps.push(Step { op: S_JUMP, to: at + 6 })
+    g.steps.push(Step { op: S_FORK, to: at + 2 })
+}
+
+/// Adds the glob `actual`, whose rule is otherwise `rule`.
+priv fn add_glob(mut g: Globs, actual: str, keep: bool, only_dir: bool) fails { BadGlob } {
+    let p = GlobParser { src: actual.clone() }
+    let classes = g.classes.len()
+    try { parse_glob(mut p, mut g)? } catch {
+        BadGlob { why } => {
+            g.classes.truncate(classes)
+            fail BadGlob { why }
+        },
+    }
+    let toks = p.toks
+    let rule = Rule { kind: P_PATH_STEPS, keep, only_dir, at: 0, len: 0 }
+
+    // A glob that starts with `**/` and cannot match another `/` is decided by the name.
+    let anywhere = toks.len() > 1 && toks[0].kind == T_PREFIX
+    let skip: u64 = if anywhere { 1 } else { 0 }
+    let named = anywhere
+    let literal = !g.fold_case && toks.len() > skip
+    let plain = !g.fold_case
+    for t in toks[skip..] {
+        match t.kind {
+            T_LIT => if t.arg == '/' { named = false },
+            T_ANY | T_STAR => literal = false,
+            T_CLASS => {
+                literal = false
+                if class_has(g.classes[t.arg.to_u64()], '/') { named = false }
+            },
+            T_OPEN | T_OR | T_CLOSE => {
+                literal = false
+                plain = false
+            },
+            _ => {
+                literal = false
+                named = false
+            },
+        }
+    }
+    let ext = named && plain && is_extension(toks[skip..])
+
+    if literal && (named || !anywhere) || ext {
+        rule.kind = if ext { P_EXT } else if named { P_NAME } else { P_PATH }
+        rule.at = g.text.len().to_u32()
+        for t in toks[(if ext { skip + 1 } else { skip })..] { let _ = g.text.push_scalar(t.arg) }
+        rule.len = g.text.len().to_u32() - rule.at
+        rule.first = if ext { ANY_BYTE } else { g.text.byte(rule.at.to_u64()).to_u16() }
+        rule.last = g.text.byte(g.text.len() - 1).to_u16()
+    } else {
+        rule.kind = if named { P_NAME_STEPS } else { P_PATH_STEPS }
+        rule.at = g.steps.len().to_u32()
+        if toks.len() == 1 && toks[0].kind == T_PREFIX {
+            push_loop(mut g, S_ANY)
+        } else {
+            let _ = compile_branch(toks, if named { 1 } else { 0 }, mut g)
+        }
+        g.steps.push(Step { op: S_END })
+        rule.len = g.steps.len().to_u32() - rule.at
+        if plain {
+            let head = g.steps[rule.at.to_u64()]
+            if head.op == S_BYTE { rule.first = head.byte.to_u16() }
+            if toks[toks.len() - 1].kind == T_LIT { rule.last = g.steps[g.steps.len() - 2].byte.to_u16() }
+        }
+    }
+    if !keep { g.ignores += 1 }
+    g.rules.push(rule)
+}
+
+/// Whether `toks` is `*.ext` with a single dot.
+priv fn is_extension(toks: [Tok]) -> bool {
+    if toks.len() < 2 || toks[0].kind != T_STAR || toks[1].kind != T_LIT || toks[1].arg != '.' { return false }
+    for t in toks[2..] { if t.kind != T_LIT || t.arg == '.' { return false } }
+    true
+}
+
+/// Adds a line of an ignore file, or a glob given on the command line.
+pub fn Globs.add_line(mut g: Globs, raw: str) fails { BadGlob } {
+    if raw.starts_with("#") { return }
+    let line: view str = if raw.ends_with("\\ ") { raw[0..] } else { raw[0..trimmed_len(raw)] }
+    if line.is_empty() { return }
+    let from: u64 = 0
+    let to = line.len()
+    let keep = false
+    let anchored = false
+    if line.starts_with("\\!") || line.starts_with("\\#") {
+        from = 1
+    } else {
+        if line.starts_with("!") {
+            keep = true
+            from = 1
+        }
+        if from < to && line.byte(from) == '/' {
+            from += 1
+            anchored = true
+        }
+    }
+    let only_dir = to > from && line.byte(to - 1) == '/'
+    if only_dir {
+        to -= 1
+        if to > from && line.byte(to - 1) == '\\' { to -= 1 }
+    }
+    let glob: view str = line[from..to]
+    let actual: str = ""
+    // Without a slash inside, the glob matches at any depth.
+    if !anchored && !glob.contains("/") && glob != "**" { actual.push("**/") }
+    actual.push(glob)
+    if actual.ends_with("/**") { actual.push("/*") }
+    add_glob(mut g, actual, keep, only_dir)?
+}
+
+/// The length of `s` without trailing white space.
+priv fn trimmed_len(s: str) -> u64 {
+    let end = s.len()
+    while end > 0 {
+        let at = s.floor_char_boundary(end - 1)
+        if !std.text.is_whitespace(std.text.decode_char(s, at).c) { break }
+        end = at
+    }
+    end
+}
+
+/// Adds the lines of the ignore file with the contents `data`. A line that is no glob is skipped;
+/// one that is not UTF-8 ends the file.
+pub fn Globs.add_file(mut g: Globs, data: [u8]) {
+    let at: u64 = 0
+    // Git skips a byte order mark.
+    while data.len() - at >= 3 && data[at] == 0xef && data[at + 1] == 0xbb && data[at + 2] == 0xbf { at += 3 }
+    while at < data.len() {
+        let nl = std.bytes.find_byte(data, at, data.len(), '\n')
+        let end = if nl < data.len() && nl > at && data[nl - 1] == '\r' { nl - 1 } else { nl }
+        let line = try { std.bytes.to_str(data[at..end])? } catch { std.Malformed { .. } => return }
+        let _ = try g.add_line(line)
+        at = nl + 1
+    }
+}
+
+/// What the rules decide about an entry: `path` is relative to the directory of the ignore file,
+/// and `name` is its last component.
+pub fn Globs.decide(g: Globs, path: [u8], name: [u8], is_dir: bool, mut memory: GlobMemory) -> u8 {
+    let i = g.rules.len()
+    while i > 0 {
+        i -= 1
+        let r = g.rules[i]
+        if r.only_dir && !is_dir { continue }
+        if rule_matches(g, r, path, name, mut memory) { return if r.keep { KEPT } else { IGNORED } }
+    }
+    NO_RULE
+}
+
+@inline
+priv fn rule_matches(g: Globs, r: Rule, path: [u8], name: [u8], mut memory: GlobMemory) -> bool {
+    let s = if r.kind == P_PATH || r.kind == P_PATH_STEPS { path } else { name }
+    let n = s.len()
+    if n == 0 { return r.kind >= P_NAME_STEPS && run_steps(g, r, s, mut memory) }
+    if r.first != ANY_BYTE && s[0].to_u16() != r.first { return false }
+    if r.last != ANY_BYTE && s[n - 1].to_u16() != r.last { return false }
+    if r.kind >= P_NAME_STEPS { return run_steps(g, r, s, mut memory) }
+    let text = g.text.view_range(r.at.to_u64(), (r.at + r.len).to_u64())
+    if r.kind == P_EXT { s.ends_with(text) } else { s.eq(text) }
+}
+
+priv fn run_steps(g: Globs, r: Rule, s: [u8], mut memory: GlobMemory) -> bool {
+    let steps = g.steps.view_of()[r.at.to_u64()..(r.at + r.len).to_u64()]
+    let base = r.at
+    let width = s.len() + 1
+    memory.stack.clear()
+    memory.seen.clear()
+    for _ in 0..(steps.len() * width + 63) / 64 { memory.seen.push(0) }
+    let pc: u64 = 0
+    let at: u64 = 0
+    loop {
+        let step = steps[pc]
+        let alive = match step.op {
+            S_BYTE => at < s.len() && s[at] == step.byte,
+            S_NOT_SLASH => at < s.len() && s[at] != '/',
+            S_ANY => at < s.len(),
+            S_CLASS => at < s.len() && class_has(g.classes[step.to.to_u64()], s[at]),
+            S_FORK => {
+                let k = pc * width + at
+                let fresh = (memory.seen[k / 64] >> (k % 64)) & 1 == 0
+                if fresh {
+                    memory.seen[k / 64] |= 1 << (k % 64)
+                    memory.stack.push(((step.to - base), at.to_u32()))
+                }
+                fresh
+            },
+            S_JUMP => true,
+            _ => {
+                if at == s.len() { return true }
+                false
+            },
+        }
+        if alive {
+            if step.op < S_FORK { at += 1 }
+            pc = if step.op == S_JUMP { (step.to - base).to_u64() } else { pc + 1 }
+        } else {
+            let .Some(next) = memory.stack.try_pop() else { return false }
+            pc = next.0.to_u64()
+            at = next.1.to_u64()
+        }
+    }
+}

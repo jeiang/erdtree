@@ -1,0 +1,55 @@
+/// Which entries are kept besides the ignore rules: `--include`, `--pattern` and `--file-type`.
+namespace erd
+
+pub struct Filter {
+    /// `--include` without `--hidden`: hidden entries must match these globs.
+    pub include: Option<Globs> = .None
+    /// `--pattern` as a regular expression on names...
+    pub regex: Option<regex.Matcher> = .None
+    /// ...or as a glob on paths, which keeps what does not match with `negated`.
+    pub glob: Option<Globs> = .None
+    pub negated: bool = false
+    /// The kind of entry the pattern applies to: a file, directory or symlink.
+    pub kind: u8 = KIND_FILE
+}
+
+pub fn Filter.is_on(f: Filter) -> bool { f.include is .Some(_) || f.has_pattern() }
+
+pub fn Filter.has_pattern(f: Filter) -> bool { f.regex is .Some(_) || f.glob is .Some(_) }
+
+/// Whether the entry `path`, whose last component is `name`, is kept, and for a directory walked. The
+/// components below the root start at `root_at`. With `--file-type dir` an entry is kept when it or a
+/// directory above it matches; otherwise directories are always kept, and those left empty are
+/// pruned later.
+pub fn Filter.keeps(f: Filter, path: [u8], name: [u8], root_at: u64, kind: u8, mut memory: GlobMemory) -> bool {
+    let is_dir = kind == KIND_DIR
+    if f.include is .Some(globs) && name[0] == '.' && globs.decide(path[root_at..], name, is_dir, mut memory) != IGNORED { return false }
+    if !f.has_pattern() { return true }
+    if f.kind == KIND_DIR {
+        let below = path[root_at..]
+        if !is_dir {
+            below = match below.rfind_byte('/') { .Some(i) => below[0..i], .None => return f.negated }
+        }
+        let found = false
+        let at: u64 = 0
+        while at < below.len() && !found {
+            let end = std.bytes.find_byte(below, at, below.len(), '/')
+            found = f.matches(below[at..end], below[at..end], mut memory)
+            at = end + 1
+        }
+        return found != f.negated
+    }
+    if is_dir { return true }
+    if f.kind != kind { return false }
+    f.matches(path[root_at..], name, mut memory) != f.negated
+}
+
+priv fn Filter.matches(f: Filter, path: [u8], name: [u8], mut memory: GlobMemory) -> bool {
+    if f.regex is .Some(m) {
+        if name.is_valid_utf8() { return regex.is_match_bytes(m, name) }
+        let text = std.text.from_utf8_lossy(name)
+        return regex.is_match_bytes(m, text)
+    }
+    if f.glob is .Some(globs) { return globs.decide(path, name, false, mut memory) == IGNORED }
+    true
+}

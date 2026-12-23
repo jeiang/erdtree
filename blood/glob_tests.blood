@@ -1,0 +1,209 @@
+namespace erd
+
+/// What the lines `file` decide about `path`: "ignored", "kept" or "none".
+priv fn verdict(file: str, path: str, is_dir: bool) -> str {
+    let g = Globs.new()
+    g.add_file(file)
+    let memory = GlobMemory.new()
+    let bytes: [u8] = path
+    let start = match bytes.rfind_byte('/') { .Some(i) => i + 1, .None => 0 }
+    match g.decide(bytes, bytes[start..], is_dir, mut memory) {
+        IGNORED => "ignored",
+        KEPT => "kept",
+        _ => "none",
+    }
+}
+
+priv fn ignored(file: str, path: str) -> bool { verdict(file, path, false) == "ignored" }
+
+priv fn ignored_dir(file: str, path: str) -> bool { verdict(file, path, true) == "ignored" }
+
+// The cases of the `ignore` crate's own tests.
+test "gitignore lines ignore what git ignores" {
+    assert ignored("months", "months")
+    assert ignored("*.lock", "Cargo.lock")
+    assert ignored("*.rs", "src/main.rs")
+    assert ignored("src/*.rs", "src/main.rs")
+    assert ignored("/*.c", "cat-file.c")
+    assert ignored("/src/*.rs", "src/main.rs")
+    assert ignored("!src/main.rs\n*.rs", "src/main.rs")
+    assert ignored_dir("foo/", "foo")
+    assert ignored("**/foo", "foo")
+    assert ignored("**/foo", "src/foo")
+    assert ignored("**/foo/**", "src/foo/bar")
+    assert ignored("**/foo/**", "wat/src/foo/bar/baz")
+    assert ignored("**/foo/bar", "foo/bar")
+    assert ignored("**/foo/bar", "src/foo/bar")
+    assert ignored("abc/**", "abc/x")
+    assert ignored("abc/**", "abc/x/y")
+    assert ignored("abc/**", "abc/x/y/z")
+    assert ignored("a/**/b", "a/b")
+    assert ignored("a/**/b", "a/x/b")
+    assert ignored("a/**/b", "a/x/y/b")
+    assert ignored("\\!xy", "!xy")
+    assert ignored("\\#foo", "#foo")
+    assert ignored("foo", "foo")
+    assert ignored("target", "grep/target")
+    assert ignored("Cargo.lock", "tabwriter-bin/Cargo.lock")
+    assert ignored("/foo/bar/baz", "foo/bar/baz")
+    assert !ignored("foo/", "xyz/foo")
+    assert ignored_dir("foo/", "xyz/foo")
+    assert !ignored("node_modules/ ", "node_modules")
+    assert !ignored("**/", "foo/bar")
+    assert ignored("path1/*", "path1/foo")
+    assert ignored(".a/b", ".a/b")
+    assert ignored("\u{feff}foo", "foo")
+}
+
+test "gitignore lines leave the rest alone" {
+    assert !ignored("amonths", "months")
+    assert !ignored("monthsa", "months")
+    assert !ignored("/src/*.rs", "src/grep/src/main.rs")
+    assert !ignored("/*.c", "mozilla-sha1/sha1.c")
+    assert !ignored("*.rs\n!src/main.rs", "src/main.rs")
+    assert !ignored("foo/", "foo")
+    assert !ignored("**/foo/**", "wat/src/afoo/bar/baz")
+    assert !ignored("**/foo/**", "wat/src/fooa/bar/baz")
+    assert !ignored("**/foo/bar", "foo/src/bar")
+    assert !ignored("#foo", "#foo")
+    assert !ignored("\n\n\n", "foo")
+    assert !ignored_dir("foo/**", "foo")
+    assert !ignored("docs/*.log", "docs/2012/x.log")
+    assert !ignored("path1/*", "path2/path1/foo")
+    assert !ignored("s*.rs", "sfoo/x.rs")
+    assert !ignored("a[b", "a")
+}
+
+test "later lines win, and a kept entry is told from an unmatched one" {
+    assert verdict("*.log\n!keep.log", "keep.log", false) == "kept"
+    assert verdict("*.log\n!keep.log", "a.log", false) == "ignored"
+    assert verdict("*.log\n!keep.log", "a.txt", false) == "none"
+    assert verdict("!x\nx", "x", false) == "ignored"
+    // A line that is not UTF-8 ends the file, and one that is no glob is skipped.
+    let g = Globs.new()
+    g.add_file(b"a\n{b\nc\n\xff\nd\n")
+    assert g.rules.len() == 2
+}
+
+test "classes, alternates and escapes" {
+    assert ignored("*.py[cod]", "x/a.pyc")
+    assert !ignored("*.py[cod]", "a.pyx")
+    assert ignored("[!a]b", "cb")
+    assert !ignored("[!a]b", "ab")
+    assert ignored("[]]", "]")
+    assert ignored("[a-]", "-")
+    // A second `-` moves the end of the range before it.
+    assert ignored("[a-c-e]", "d")
+    assert !ignored("[a-c-b]", "c")
+    assert ignored("[-a]", "-") && ignored("[-a]", "a")
+    assert ignored("a[", "a[")
+    assert ignored("a[[", "a[[")
+    assert ignored("a[b[c]", "a[")
+    assert ignored("{a,b}c", "bc")
+    assert ignored("{a,b{c,d}}e", "bde")
+    assert !ignored("{a,b}c", "cc")
+    assert ignored("{,x}a", "xa")
+    assert !ignored("{,x}a", "a")
+    assert ignored("{}a", "a")
+    assert ignored("*.{o,{so,a}}", "d/x.so")
+    assert ignored("a\\*b", "a*b")
+    assert !ignored("a\\*b", "axb")
+    // A class matches bytes, so a negated one matches a slash too, as in `globset`.
+    assert ignored("foo[!a]bar", "x/foo/bar")
+    // `?` is one byte, and a character of two bytes is not.
+    assert !ignored("a?", "a\u{e9}")
+    assert ignored("a??", "a\u{e9}")
+}
+
+test "globs of the command line refuse what does not parse" {
+    for (glob, want) in [
+        ("a[", "unclosed character class; missing ']'"),
+        ("[z-a]", "invalid range; 'z' > 'a'"),
+        ("{a", "unclosed alternate group; missing '}' (maybe escape '{' with '[{]'?)"),
+        ("a}", "unopened alternate group; missing '{' (maybe escape '}' with '[}]'?)"),
+        ("a\\", "dangling '\\'"),
+    ] {
+        let g = Globs { strict_class: true }
+        let got = try {
+            g.add_line(glob)?
+            "parsed"
+        } catch { BadGlob { why } => why }
+        assert got == want
+        assert g.is_empty()
+    }
+}
+
+test "case folding covers ASCII letters" {
+    let g = Globs { fold_case: true }
+    g.add_line("*.R[s-t]")?
+    let memory = GlobMemory.new()
+    assert g.decide("a.rS", "a.rS", false, mut memory) == IGNORED
+    assert g.decide("a.Rt", "a.Rt", false, mut memory) == IGNORED
+    assert g.decide("a.ru", "a.ru", false, mut memory) == NO_RULE
+}
+
+/// `toks` matched against `s` straight from the meaning of each token, without steps or memory.
+priv fn spec(toks: [Tok], i: u64, s: [u8], at: u64, classes: [[u64; 4]]) -> bool {
+    if i == toks.len() { return at == s.len() }
+    let t = toks[i]
+    let rest = s.len() - at
+    match t.kind {
+        T_LIT => rest > 0 && s[at].to_u32() == t.arg && spec(toks, i + 1, s, at + 1, classes),
+        T_ANY => rest > 0 && s[at] != '/' && spec(toks, i + 1, s, at + 1, classes),
+        T_CLASS => rest > 0 && class_has(classes[t.arg.to_u64()], s[at]) && spec(toks, i + 1, s, at + 1, classes),
+        T_STAR => {
+            for n in 0..=rest {
+                if n > 0 && s[at + n - 1] == '/' { return false }
+                if spec(toks, i + 1, s, at + n, classes) { return true }
+            }
+            false
+        },
+        T_PREFIX => {
+            for n in 0..=rest { if (n == 0 || s[at + n - 1] == '/') && spec(toks, i + 1, s, at + n, classes) { return true } }
+            false
+        },
+        T_SUFFIX => {
+            if rest == 0 || s[at] != '/' { return false }
+            for n in 1..=rest { if spec(toks, i + 1, s, at + n, classes) { return true } }
+            false
+        },
+        _ => {
+            if rest == 0 || s[at] != '/' { return false }
+            for n in 1..=rest { if s[at + n - 1] == '/' && spec(toks, i + 1, s, at + n, classes) { return true } }
+            false
+        },
+    }
+}
+
+priv const PIECES: [str; 12] = ["a", "b", ".", "*", "?", "/", "**", "**/", "/**", "[ab]", "[!a]", "a*"]
+priv const LETTERS: [str; 4] = ["a", "b", ".", "/"]
+
+test "compiled globs match what their tokens mean" (seed: u64, mut t: std.Tape) {
+    let glob = ""
+    for _ in 0..1 + t.pick(6) { glob.push(PIECES[t.pick(12)]) }
+    let path = ""
+    for _ in 0..t.pick(9) { path.push(LETTERS[t.pick(4)]) }
+    let g = Globs.new()
+    let p = GlobParser { src: glob.clone() }
+    parse_glob(mut p, mut g)?
+    // A lone `**` matches everything.
+    let want = p.toks.len() == 1 && p.toks[0].kind == T_PREFIX || spec(p.toks, 0, path, 0, g.classes)
+
+    let h = Globs.new()
+    add_glob(mut h, glob, false, false)?
+    let memory = GlobMemory.new()
+    let bytes: [u8] = path
+    let start = match bytes.rfind_byte('/') { .Some(i) => i + 1, .None => 0 }
+    let got = h.decide(bytes, bytes[start..], false, mut memory) == IGNORED
+    std.test.assert_eq("$seed: $glob on $path", got, want)
+}
+
+test "a glob of forks stays linear" {
+    let glob = ""
+    for _ in 0..40 { glob.push("*a") }
+    glob.push("{b,c}{b,c}{b,c}{b,c}{b,c}{b,c}{b,c}{b,c}{b,c}{b,c}{b,c}{b,c}{b,c}{b,c}{b,c}{b,c}{b,c}{b,c}{b,c}{b,c}{b,c}{b,c}{b,c}{b,c}d")
+    let name = ""
+    for _ in 0..200 { name.push("a") }
+    for _ in 0..24 { name.push("b") }
+    assert !ignored(glob, name)
+}

@@ -1,0 +1,439 @@
+/// The walked hierarchy: joins the columns of the workers, sums sizes, and works out which entries
+/// are shown in which order. Entries are numbers into the columns.
+namespace erd
+
+/// In `flags`: the last shown child of its parent.
+pub const IS_LAST: u8 = 64
+
+/// Fewer entries than this are sorted by one thread.
+priv const PAR_SORT_MIN: u64 = 8192
+
+pub struct Tree {
+    pub cols: Cols
+    pub parent: Vec<u32>
+    pub root: u32
+    /// Shown entries in pre-order with sorted children, down to the display level.
+    pub order: Vec<u32>
+    pub count: FileCount
+    /// Whether nothing is shown below the root.
+    pub stump: bool
+    pub widths: Widths
+}
+
+/// Counts for the summary line.
+@derive(Copy)
+pub struct FileCount {
+    pub dirs: u64 = 0
+    pub files: u64 = 0
+    pub links: u64 = 0
+    pub ignored: u64 = 0
+}
+
+/// What the columns of the output need to know about all their rows.
+@derive(Copy)
+pub struct Widths {
+    /// The largest size, or `NO_SIZE` when no entry has one.
+    pub size: u64 = NO_SIZE
+    /// For each unit but the last, the largest size below the next one, plus one.
+    pub below: [u64; 4] = [0; 4]
+    pub ino: u64 = 0
+    pub nlink: u32 = 0
+}
+
+/// The entries `start..end` have the parent `parent`.
+@derive(Copy)
+priv struct Run {
+    pub start: u32
+    pub end: u32
+    pub parent: u32
+}
+
+/// The children of entry `p` are `list[start(p)..end[p]]`; ranges follow each other in the order of
+/// the parents.
+pub struct Children {
+    pub end: Vec<u32>
+    pub list: Vec<u32>
+}
+
+@inline
+pub fn Children.range(c: Children, p: u32) -> (u64, u64) {
+    let i = p.to_u64()
+    (if i == 0 { 0 } else { c.end[i - 1].to_u64() }, c.end[i].to_u64())
+}
+
+pub fn FileCount.add(mut c: FileCount, flags: u8) {
+    if flags & KIND_MASK == KIND_DIR {
+        c.dirs += 1
+    } else if flags & IS_LINK != 0 {
+        c.links += 1
+    } else {
+        c.files += 1
+    }
+}
+
+pub fn FileCount.plus(a: FileCount, b: FileCount) -> FileCount {
+    FileCount { dirs: a.dirs + b.dirs, files: a.files + b.files, links: a.links + b.links, ignored: a.ignored + b.ignored }
+}
+
+pub fn FileCount.is_empty(c: FileCount) -> bool { c.dirs + c.files + c.links + c.ignored == 0 }
+
+/// Builds the tree of the columns `sinks`, whose first entry is the root. `now` stands in for missing
+/// timestamps, and `limits` are the least sizes of the units above bytes, when sizes are shown in
+/// them.
+pub fn Tree.build(move sinks: Vec<Cols>, o: Opts, now: Stamp, limits: Option<[u64; 4]>) -> Tree needs { std.tasks.Tasks } {
+    let (cols, parent, runs, root) = join(move sinks)
+    let children = Children.from_runs(cols.len(), runs)
+    let skip = duplicates(cols, parent)
+    sum_sizes(mut cols, parent, runs, skip)
+    let order = Sorting { sort: o.sort, now }
+    order.sort_children(cols, mut children, o.level, o.threads)
+
+    let t = Tree { cols: move cols, parent: move parent, root, order: [], count: FileCount {}, stump: false, widths: Widths {} }
+    let widths = if o.min_size == 0 { t.measure([], limits, o.long) } else { Widths {} }
+
+    let filtered = o.prune || o.pattern is .Some(_) || o.dirs_only || o.min_size > 0
+    let alive: Vec<bool> = if filtered { Vec.filled(t.cols.len(), true) } else { [] }
+    let hidden = FileCount {}
+    if o.prune || o.pattern is .Some(_) { t.prune(mut alive) }
+    if o.dirs_only { for i in 0..alive.len() { if t.cols.flags[i] & KIND_MASK != KIND_DIR && i != t.root.to_u64() { alive[i] = false } } }
+    if o.min_size > 0 {
+        hidden = t.hide_small(o.min_size, mut alive)
+        widths = t.measure(alive, limits, o.long)
+    }
+    t.widths = widths
+    t.order = t.preorder(children, alive, o.level)
+
+    let count = FileCount {}
+    for i in 0..t.cols.len() { if i != t.root.to_u64() && (alive.is_empty() || alive[i]) { count.add(t.cols.flags[i]) } }
+    t.stump = count.is_empty()
+    t.count = count.plus(hidden)
+    if o.report_ignored { t.count.ignored = t.cols.ignored }
+    t
+}
+
+/// Joins the columns of the workers: the longest ones stay in place and the others are added to
+/// them. Returns the parent of each entry, the runs of equal parents and the root too.
+priv fn join(move sinks: Vec<Cols>) -> (Cols, Vec<u32>, Vec<Run>, u32) {
+    let base: u64 = 0
+    for k in 1..sinks.len() { if sinks[k].len() > sinks[base].len() { base = k } }
+    let offset: Vec<u32> = Vec.filled(sinks.len(), 0)
+    let total = sinks[base].len()
+    for k in 0..sinks.len() {
+        if k != base {
+            offset[k] = total.to_u32()
+            total += sinks[k].len()
+        }
+    }
+
+    let parent: Vec<u32> = Vec.with_capacity(total)
+    let runs: Vec<Run> = []
+    let c = std.mem.replace(mut sinks[base], move Cols.new())
+    add_runs(c, offset, mut parent, mut runs)
+    for k in 0..sinks.len() {
+        if k == base { continue }
+        let s = std.mem.replace(mut sinks[k], move Cols.new())
+        add_runs(s, offset, mut parent, mut runs)
+        let names = c.names.len().to_u32()
+        let targets = c.targets.len().to_u32()
+        let nodes = offset[k]
+        c.names.push_bytes(s.names)
+        c.targets.push_bytes(s.targets)
+        c.name_end.reserve(s.len())
+        for end in s.name_end { c.name_end.push(names + end) }
+        for x in s.linked { c.linked.push(Linked { node: nodes + x.node, ..x }) }
+        for x in s.links { c.links.push(LinkAt { node: nodes + x.node, start: targets + x.start, end: targets + x.end }) }
+        c.depth.append_copy(s.depth)
+        c.flags.append_copy(s.flags)
+        c.size.append_copy(s.size)
+        c.mode.append_copy(s.mode)
+        c.ino.append_copy(s.ino)
+        c.nlink.append_copy(s.nlink)
+        c.uid.append_copy(s.uid)
+        c.gid.append_copy(s.gid)
+        c.modified.append_copy(s.modified)
+        c.accessed.append_copy(s.accessed)
+        c.created.append_copy(s.created)
+        c.style.append_copy(s.style)
+        c.ignored += s.ignored
+    }
+    (move c, move parent, move runs, offset[0])
+}
+
+/// Adds the entries of `c` to `parent` and `runs`, with the entries of sink `k` numbered from
+/// `offset[k]`.
+priv fn add_runs(c: Cols, offset: Vec<u32>, mut parent: Vec<u32>, mut runs: Vec<Run>) {
+    for k in 0..c.runs.len() {
+        let run = c.runs[k]
+        let end = if k + 1 < c.runs.len() { c.runs[k + 1].start } else { c.len().to_u32() }
+        let start = parent.len().to_u32()
+        let global = if run.parent.index == NONE { NONE } else { offset[run.parent.sink.to_u64()] + run.parent.index }
+        for _ in run.start..end { parent.push(global) }
+        if global != NONE { runs.push(Run { start, end: parent.len().to_u32(), parent: global }) }
+    }
+}
+
+/// Groups `n` entries by parent.
+priv fn Children.from_runs(n: u64, runs: [Run]) -> Children {
+    let end: Vec<u32> = Vec.filled(n, 0)
+    for r in runs { end[r.parent.to_u64()] += r.end - r.start }
+    let sum: u32 = 0
+    for slot in mut end {
+        let count = slot
+        slot = sum
+        sum += count
+    }
+    let list: Vec<u32> = Vec.filled(sum.to_u64(), 0)
+    // Each `end` moves from the start of its range to the end.
+    for r in runs {
+        let at = end[r.parent.to_u64()].to_u64()
+        for i in r.start..r.end { list[at + (i - r.start).to_u64()] = i }
+        end[r.parent.to_u64()] += r.end - r.start
+    }
+    Children { end: move end, list: move list }
+}
+
+/// The entries that do not count towards the size of their directory: of those with the same inode
+/// only one does, preferably one not reached through a symlink, then the one with the least path.
+/// Empty when every entry counts.
+priv fn duplicates(c: Cols, parent: Vec<u32>) -> Vec<bool> {
+    let skip: Vec<bool> = []
+    let n = c.linked.len()
+    if n < 2 { return skip }
+    // An open hash table of the best entry of each inode so far.
+    let bits: u64 = 4
+    while (1 << bits) < n * 2 { bits += 1 }
+    let mask = (1 << bits) - 1
+    let table: Vec<u32> = Vec.filled(1 << bits, NONE)
+    for k in 0..n {
+        let x = c.linked[k]
+        let at = (x.ino ^ x.dev).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (64 - bits)
+        loop {
+            let held = table[at]
+            if held == NONE {
+                table[at] = k.to_u32()
+                break
+            }
+            let y = c.linked[held.to_u64()]
+            if x.ino == y.ino && x.dev == y.dev {
+                if skip.is_empty() { skip = Vec.filled(c.len(), false) }
+                if counts_first(c, parent, x.node, y.node) {
+                    skip[y.node.to_u64()] = true
+                    table[at] = k.to_u32()
+                } else {
+                    skip[x.node.to_u64()] = true
+                }
+                break
+            }
+            at = (at + 1) & mask
+        }
+    }
+    skip
+}
+
+/// Whether `a` counts rather than `b`, another entry of the same inode.
+@cold
+priv fn counts_first(c: Cols, parent: Vec<u32>, a: u32, b: u32) -> bool {
+    let (la, lb) = (through_symlink(c, parent, a), through_symlink(c, parent, b))
+    if la != lb { return lb }
+    // The order of their paths: that of the names below their closest common ancestor.
+    let (x, y) = (a, b)
+    while c.depth[x.to_u64()] > c.depth[y.to_u64()] { x = parent[x.to_u64()] }
+    while c.depth[y.to_u64()] > c.depth[x.to_u64()] { y = parent[y.to_u64()] }
+    if x == y { return c.depth[a.to_u64()] < c.depth[b.to_u64()] }
+    while parent[x.to_u64()] != parent[y.to_u64()] {
+        x = parent[x.to_u64()]
+        y = parent[y.to_u64()]
+    }
+    std.bytes.cmp(c.name(x.to_u64()), c.name(y.to_u64())) is .Less
+}
+
+priv fn through_symlink(c: Cols, parent: Vec<u32>, i: u32) -> bool {
+    let at = i
+    while at != NONE {
+        if c.flags[at.to_u64()] & IS_LINK != 0 { return true }
+        at = parent[at.to_u64()]
+    }
+    false
+}
+
+/// Gives each directory the sum of the sizes of its entries that count, or none when that is zero.
+priv fn sum_sizes(mut c: Cols, parent: Vec<u32>, runs: [Run], skip: Vec<bool>) {
+    let n = c.len()
+    // The files of a run are next to each other. Sums saturate, so their order does not matter.
+    for r in runs {
+        let sum: u64 = 0
+        for i in r.start.to_u64()..r.end.to_u64() {
+            let s = c.size[i]
+            if s != NO_SIZE && (skip.is_empty() || !skip[i]) && c.flags[i] & KIND_MASK != KIND_DIR { sum = sum.saturating_add(s) }
+        }
+        add_size(mut c.size, r.parent.to_u64(), sum)
+    }
+    // Then directories, the deepest first, so that each is complete when it is added to its parent.
+    let count: Vec<u32> = []
+    for i in 0..n {
+        if c.flags[i] & KIND_MASK == KIND_DIR && c.size[i] != NO_SIZE {
+            let d = c.depth[i].to_u64()
+            while count.len() <= d { count.push(0) }
+            count[d] += 1
+        }
+    }
+    let total: u32 = 0
+    for k in 0..count.len() {
+        let d = count.len() - 1 - k
+        let here = count[d]
+        count[d] = total
+        total += here
+    }
+    let dirs: Vec<u32> = Vec.filled(total.to_u64(), 0)
+    for i in 0..n {
+        if c.flags[i] & KIND_MASK == KIND_DIR && c.size[i] != NO_SIZE {
+            let d = c.depth[i].to_u64()
+            dirs[count[d].to_u64()] = i.to_u32()
+            count[d] += 1
+        }
+    }
+    // A directory of directories only gets its first size here, and is not in `dirs` yet.
+    let extra: Vec<u32> = []
+    let k: u64 = 0
+    let deepest: u32 = if dirs.is_empty() { 0 } else { c.depth[dirs[0].to_u64()] }
+    let depth = deepest
+    while depth > 0 {
+        let next: Vec<u32> = []
+        while k < dirs.len() && c.depth[dirs[k].to_u64()] == depth {
+            raise(mut c, parent, dirs[k], skip, mut next)
+            k += 1
+        }
+        for i in extra { raise(mut c, parent, i, skip, mut next) }
+        extra = move next
+        depth -= 1
+    }
+}
+
+/// Adds the size of the directory `i` to its parent, and notes the parent in `first` when that is the
+/// first size it gets.
+@inline
+priv fn raise(mut c: Cols, parent: Vec<u32>, i: u32, skip: Vec<bool>, mut first: Vec<u32>) {
+    if !skip.is_empty() && skip[i.to_u64()] { return }
+    let up = parent[i.to_u64()]
+    if c.size[up.to_u64()] == NO_SIZE { first.push(up) }
+    add_size(mut c.size, up.to_u64(), c.size[i.to_u64()])
+}
+
+@inline
+priv fn add_size(mut size: Vec<u64>, i: u64, more: u64) {
+    if more == 0 { return }
+    size[i] = if size[i] == NO_SIZE { more } else { size[i].saturating_add(more) }
+}
+
+/// Every entry after its parent.
+priv fn Tree.parents_first(t: Tree) -> Vec<u32> {
+    let start: Vec<u32> = []
+    for d in t.cols.depth {
+        while start.len() <= d.to_u64() + 1 { start.push(0) }
+        start[d.to_u64() + 1] += 1
+    }
+    for d in 1..start.len() { start[d] += start[d - 1] }
+    let out: Vec<u32> = Vec.filled(t.cols.len(), 0)
+    for i in 0..t.cols.len() {
+        let d = t.cols.depth[i].to_u64()
+        out[start[d].to_u64()] = i.to_u32()
+        start[d] += 1
+    }
+    out
+}
+
+/// Hides the directories, other than the root, without anything else below them.
+priv fn Tree.prune(t: Tree, mut alive: Vec<bool>) {
+    let holds: Vec<bool> = Vec.filled(alive.len(), false)
+    let order = t.parents_first()
+    for k in 0..order.len() {
+        let i = order[order.len() - 1 - k].to_u64()
+        if t.cols.flags[i] & KIND_MASK != KIND_DIR { holds[i] = true }
+        let p = t.parent[i]
+        if p == NONE { continue }
+        if holds[i] { holds[p.to_u64()] = true } else { alive[i] = false }
+    }
+}
+
+/// Hides the shown entries smaller than `min` without a larger one below them, and counts them.
+priv fn Tree.hide_small(t: Tree, min: u64, mut alive: Vec<bool>) -> FileCount {
+    let shown: Vec<bool> = Vec.filled(alive.len(), false)
+    let hidden = FileCount {}
+    let order = t.parents_first()
+    for k in 0..order.len() {
+        let i = order[order.len() - 1 - k].to_u64()
+        if !alive[i] { continue }
+        if t.cols.size[i] != NO_SIZE && t.cols.size[i] >= min { shown[i] = true }
+        let p = t.parent[i]
+        if p == NONE { continue }
+        if shown[i] {
+            shown[p.to_u64()] = true
+        } else {
+            alive[i] = false
+            hidden.add(t.cols.flags[i])
+        }
+    }
+    hidden
+}
+
+/// The shown entries, parents before children, down to depth `level`. Marks the last shown child of
+/// each of them.
+priv fn Tree.preorder(mut t: Tree, children: Children, alive: Vec<bool>, level: u32) -> Vec<u32> {
+    let order: Vec<u32> = Vec.with_capacity(t.cols.len())
+    let stack: Vec<u32> = [t.root]
+    t.cols.flags[t.root.to_u64()] |= IS_LAST
+    while stack.try_pop() is .Some(i) {
+        order.push(i)
+        if t.cols.depth[i.to_u64()] >= level { continue }
+        let (from, to) = children.range(i)
+        let last = true
+        for k in 0..to - from {
+            let child = children.list[to - 1 - k]
+            if !alive.is_empty() && !alive[child.to_u64()] { continue }
+            if last {
+                t.cols.flags[child.to_u64()] |= IS_LAST
+                last = false
+            }
+            stack.push(child)
+        }
+    }
+    order
+}
+
+/// What the column widths depend on, over the entries `alive`, or all of them if it is empty.
+priv fn Tree.measure(t: Tree, alive: Vec<bool>, limits: Option<[u64; 4]>, long: bool) -> Widths {
+    let w = Widths {}
+    for i in 0..t.cols.len() {
+        if !alive.is_empty() && !alive[i] { continue }
+        let s = t.cols.size[i]
+        if s != NO_SIZE {
+            if w.size == NO_SIZE || s > w.size { w.size = s }
+            if limits is .Some(least) { for k in 0..4 { if s < least[k] && s >= w.below[k] { w.below[k] = s + 1 } } }
+        }
+        if long {
+            w.ino = std.num.max(w.ino, t.cols.ino[i])
+            w.nlink = std.num.max(w.nlink, t.cols.nlink[i])
+        }
+    }
+    w
+}
+
+/// The target of the symlink `i`, if it is known.
+pub fn Tree.link_target(t: Tree, i: u32) -> Option<[u8]> {
+    let found = try { t.cols.links.view_of().binary_search_by({ x => x.node.cmp(i) })? } catch { NotFound {} => return .None }
+    let x = t.cols.links[found]
+    .Some(t.cols.targets.view_range(x.start.to_u64(), x.end.to_u64()))
+}
+
+/// Entries in the order the iflat layout shows them; the flat one shows the same list reversed. Name
+/// sorts keep the hierarchy. Other sorts are global: after the root, every entry is ordered by the
+/// sort across the whole tree, and ties list a directory before its contents.
+pub fn Tree.flat_order(t: Tree, sort: Sort, now: Stamp, threads: u64) -> Vec<u32> needs { std.tasks.Tasks } {
+    if sort.by == BY_NAME || sort.by == BY_NAME_CI || t.order.len() < 2 { return t.order.clone() }
+    let s = Sorting { sort, now, by_position: true }
+    let sorted = s.sort_long(t.cols, t.order.view_of()[1..], threads)
+    let out: Vec<u32> = Vec.with_capacity(t.order.len())
+    out.push(t.order[0])
+    out.append_copy(sorted)
+    out
+}

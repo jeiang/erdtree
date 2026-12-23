@@ -1,0 +1,340 @@
+/// Command-line arguments, with the syntax and messages of `clap`.
+namespace erd
+
+/// Why the arguments are refused: the message of a usage error, or a text that was asked for.
+pub enum Refusal {
+    Usage(str)
+    Shown(str)
+    Failed(str)
+}
+
+/// An option. Its kind says what it takes.
+priv struct Spec {
+    pub long: str
+    /// Its short form, or 0.
+    pub short: u8
+    pub kind: u8
+    /// The name of its value in messages.
+    pub value: str
+    /// The values it takes, for `K_CHOICE`; a `|` starts an alias of the one before.
+    pub choices: [str; 12]
+}
+
+priv const K_FLAG: u8 = 0
+priv const K_TEXT: u8 = 1
+priv const K_NUMBER: u8 = 2
+priv const K_SIZE: u8 = 3
+priv const K_CHOICE: u8 = 4
+/// Text that may be given several times.
+priv const K_TEXTS: u8 = 5
+
+priv const NO_CHOICES: [str; 12] = ["", "", "", "", "", "", "", "", "", "", "", ""]
+
+priv fn flag(long: str, short: u8) -> Spec { Spec { long: long.clone(), short, kind: K_FLAG, value: "", choices: NO_CHOICES } }
+
+priv fn valued(long: str, short: u8, kind: u8, value: str) -> Spec { Spec { long: long.clone(), short, kind, value: value.clone(), choices: NO_CHOICES } }
+
+priv fn choice(long: str, short: u8, value: str, move choices: [str; 12]) -> Spec { Spec { long: long.clone(), short, kind: K_CHOICE, value: value.clone(), choices } }
+
+/// Every option, in the order the help lists them.
+priv fn specs() -> Vec<Spec> {
+    [
+        valued("config", 'c', K_TEXT, "CONFIG"),
+        choice("color", 'C', "COLOR", ["none", "auto", "force", "", "", "", "", "", "", "", "", ""]),
+        choice("disk-usage", 'd', "DISK_USAGE", ["logical", "physical", "line", "word", "block", "", "", "", "", "", "", ""]),
+        flag("follow", 'f'),
+        flag("classify", 'F'),
+        flag("human", 'H'),
+        flag("no-ignore", 'i'),
+        flag("icons", 'I'),
+        flag("long", 'l'),
+        flag("group", 0),
+        flag("ino", 0),
+        flag("nlink", 0),
+        flag("octal", 0),
+        choice("time", 0, "TIME", ["create", "access|atime", "mod|mtime", "", "", "", "", "", "", "", "", ""]),
+        choice("time-format", 0, "TIME_FORMAT", ["iso", "iso-strict", "short", "default", "", "", "", "", "", "", "", ""]),
+        valued("level", 'L', K_NUMBER, "NUM"),
+        valued("traversal-depth", 0, K_NUMBER, "NUM"),
+        valued("pattern", 'p', K_TEXT, "PATTERN"),
+        flag("glob", 0),
+        flag("iglob", 0),
+        choice("file-type", 't', "FILE_TYPE", ["file", "dir", "link", "", "", "", "", "", "", "", "", ""]),
+        valued("min-size", 0, K_SIZE, "SIZE"),
+        flag("prune", 'P'),
+        choice("sort", 's', "SORT", ["name", "rname", "nameci", "rnameci", "size", "rsize", "access|atime", "raccess|ratime", "create", "rcreate", "mod|mtime", "rmod|rmtime"]),
+        choice("dir-order", 0, "DIR_ORDER", ["none", "first", "last", "", "", "", "", "", "", "", "", ""]),
+        valued("threads", 'T', K_NUMBER, "THREADS"),
+        choice("unit", 'u', "UNIT", ["bin", "si", "", "", "", "", "", "", "", "", "", ""]),
+        flag("one-file-system", 'x'),
+        choice("layout", 'y', "LAYOUT", ["regular", "inverted", "flat", "iflat", "", "", "", "", "", "", "", ""]),
+        flag("hidden", '.'),
+        valued("exclude", 0, K_TEXTS, "GLOB"),
+        valued("include", 0, K_TEXTS, "GLOB"),
+        flag("no-git", 0),
+        choice("completions", 0, "COMPLETIONS", ["bash", "elvish", "fish", "powershell", "zsh", "", "", "", "", "", "", ""]),
+        flag("dirs-only", 0),
+        flag("no-config", 0),
+        flag("no-progress", 0),
+        flag("no-report", 0),
+        flag("report-ignored", 0),
+        flag("summarize", 0),
+        flag("suppress-size", 0),
+        flag("truncate", 0),
+    ]
+}
+
+/// The arguments that were given: a text for each option, empty for a flag. A choice is the position
+/// of its value.
+pub struct Given {
+    values: Map<str, str> = Map.new()
+    pub exclude: Vec<str> = []
+    pub include: Vec<str> = []
+    pub dirs: Vec<std.bytes.Bytes> = []
+}
+
+pub fn Given.has(g: Given, long: str) -> bool { g.values.contains(long) }
+
+pub fn Given.text(g: Given, long: str) -> Option<str> { g.values.lookup(long) }
+
+priv fn Given.number(g: Given, long: str, missing: u64) -> u64 {
+    match g.values.lookup(long) { .Some(v) => std.num.parse_u64(v) ?? missing, .None => missing }
+}
+
+priv const TRY_HELP: str = "\n\nFor more information, try '--help'."
+
+/// How messages name an option: `--level <NUM>`.
+priv fn Spec.shown(s: Spec) -> str { if s.kind == K_FLAG { "--${s.long}" } else { "--${s.long} <${s.value}>" } }
+
+priv fn Spec.choices_text(s: Spec) -> str {
+    let out = "\n  [possible values: "
+    for k in 0..12 {
+        if s.choices[k].is_empty() { break }
+        if k > 0 { out.push(", ") }
+        out.push(first_name(s.choices[k]))
+    }
+    out.push("]")
+    out
+}
+
+priv fn first_name(names: str) -> str { names[0..std.bytes.find_byte(names, 0, names.len(), '|')].clone() }
+
+priv fn unexpected(shown: str) -> Refusal {
+    .Usage("error: unexpected argument '$shown' found\n\n  tip: to pass '$shown' as a value, use '-- $shown'\n\nUsage: erd [OPTIONS] [DIR]...$TRY_HELP")
+}
+
+priv fn invalid(s: Spec, value: str, why: str) -> Refusal { .Usage("error: invalid value '$value' for '${s.shown()}'$why$TRY_HELP") }
+
+/// Parses `args`; a later value of an option replaces an earlier one.
+pub fn parse_args(args: Vec<std.bytes.Bytes>) -> Given fails { Refusal } {
+    let table = specs()
+    let g = Given {}
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i].view_of()
+        i += 1
+        if arg.len() < 2 || arg[0] != '-' {
+            g.dirs.push(args[i - 1].clone())
+            continue
+        }
+        if arg.eq(b"--") {
+            while i < args.len() {
+                g.dirs.push(args[i].clone())
+                i += 1
+            }
+            break
+        }
+        if arg[1] == '-' {
+            let eq = std.bytes.find_byte(arg, 0, arg.len(), '=')
+            let name = std.text.from_utf8_lossy(arg[2..eq])
+            if name == "help" { fail .Shown(HELP) }
+            if name == "version" { fail .Shown("erdtree 4.0.0\n") }
+            let .Some(k) = table.find_index({ s => s.long == name }) else { fail unexpected("--$name") }
+            if eq < arg.len() {
+                g.take(table[k], .Some(arg[eq + 1..]), true)?
+            } else if table[k].kind == K_FLAG {
+                g.take(table[k], .None, false)?
+            } else {
+                i = g.take_next(table[k], args, i)?
+            }
+            continue
+        }
+        let at: u64 = 1
+        while at < arg.len() {
+            let short = arg[at]
+            at += 1
+            if short == 'h' { fail .Shown(SHORT_HELP) }
+            if short == 'V' { fail .Shown("erdtree 4.0.0\n") }
+            let .Some(k) = table.find_index({ s => s.short == short && short != 0 }) else {
+                let rest = std.text.from_utf8_lossy(arg[at - 1..])
+                fail unexpected("-${char_text(std.text.decode_char(rest, 0).c + 0)}")
+            }
+            if table[k].kind == K_FLAG {
+                g.take(table[k], .None, false)?
+            } else {
+                if at < arg.len() {
+                    if arg[at] == '=' { at += 1 }
+                    g.take(table[k], .Some(arg[at..]), true)?
+                } else {
+                    i = g.take_next(table[k], args, i)?
+                }
+                break
+            }
+        }
+    }
+    g
+}
+
+/// Takes the argument at `i` as the value of `s`, unless it looks like an option.
+priv fn Given.take_next(mut g: Given, s: Spec, args: Vec<std.bytes.Bytes>, i: u64) -> u64 fails { Refusal } {
+    if i >= args.len() || args[i].len() > 1 && args[i].byte(0) == '-' {
+        // A negative number is an argument of its own, which is refused before the missing value.
+        if i < args.len() && args[i].len() > 1 && args[i].byte(1) >= '0' && args[i].byte(1) <= '9' {
+            fail unexpected("-${char_text(args[i].byte(1).to_u32())}")
+        }
+        fail .Usage("error: a value is required for '${s.shown()}' but none was supplied${if s.kind == K_CHOICE { s.choices_text() } else { "" }}$TRY_HELP")
+    }
+    g.take(s, .Some(args[i].view_of()), false)?
+    i + 1
+}
+
+/// Records `value` for `s` after checking it.
+priv fn Given.take(mut g: Given, s: Spec, value: Option<[u8]>, joined: bool) fails { Refusal } {
+    let .Some(raw) = value else {
+        g.values.insert(s.long.clone(), "")
+        return
+    }
+    let text = try { std.bytes.to_str(raw)? } catch {
+        std.Malformed { .. } => fail .Usage("error: invalid UTF-8 was detected in one or more arguments\n\nUsage: erd [OPTIONS] [DIR]...$TRY_HELP"),
+    }
+    let kept = text.clone()
+    match s.kind {
+        K_FLAG => fail .Usage("error: unexpected value '$text' for '--${s.long}' found; no more were expected\n\nUsage: erd --${s.long} [DIR]...$TRY_HELP"),
+        K_NUMBER => {
+            let _ = try { std.num.parse_u64(if text.starts_with("+") { text[1..].clone() } else { text.clone() })? } catch {
+                std.Overflow { .. } => fail invalid(s, text, ": number too large to fit in target type"),
+                std.Malformed { .. } => fail invalid(s, text, if text.is_empty() { ": cannot parse integer from empty string" } else { ": invalid digit found in string" }),
+            }
+        },
+        K_SIZE => { let _ = try { parse_size(text)? } catch { BadSize { why } => fail invalid(s, text, ": $why") } },
+        K_CHOICE => {
+            let found: Option<u64> = .None
+            for k in 0..12 { if !s.choices[k].is_empty() && s.choices[k].split("|").contains(text) { found = .Some(k) } }
+            if text.is_empty() { fail .Usage("error: a value is required for '${s.shown()}' but none was supplied${s.choices_text()}$TRY_HELP") }
+            let .Some(k) = found else { fail invalid(s, text, s.choices_text()) }
+            kept = "$k"
+        },
+        _ => (),
+    }
+    if s.long == "exclude" { g.exclude.push(move kept) } else if s.long == "include" { g.include.push(move kept) } else { g.values.insert(s.long.clone(), move kept) }
+}
+
+/// Fills in what `g` leaves out from `config`.
+pub fn Given.or_else(mut g: Given, config: Given) {
+    config.values.for_each({ k, v => if !g.values.contains(k) { g.values.insert(k.clone(), v.clone()) } })
+    if g.exclude.is_empty() { g.exclude = config.exclude.clone() }
+    if g.include.is_empty() { g.include = config.include.clone() }
+}
+
+pub struct BadSize {
+    pub why: str
+}
+
+/// The value of a size such as `10KB`, and whether it has a unit.
+pub fn parse_size(input: str) -> (u64, bool) fails { BadSize } {
+    let text = input.trim()
+    let end: u64 = 0
+    while end < text.len() && text.byte(end) >= '0' && text.byte(end) <= '9' { end += 1 }
+    if end == 0 { fail BadSize { why: "'$input' is not a valid size; expected an integer with an optional unit such as 500, 10KB or 1GiB" } }
+    let digits: str = text[0..end].clone()
+    let n = try { std.num.parse_u64(digits)? } catch { std.Overflow { .. } | std.Malformed { .. } => fail BadSize { why: "'$digits' is too large" } }
+    let unit = text[end..].clone().trim()
+    if unit.is_empty() { return (n, false) }
+    for si in [true, false] {
+        for k in 0..6 {
+            let name = if si { SI_UNITS[k] } else { BIN_UNITS[k] }
+            if name.len() == unit.len() && std.bytes.eq_ignore_ascii_case(unit, 0, unit.len(), name) {
+                return try { (n.checked_mul(unit_base(si, k))?, true) } catch { std.Overflow { .. } => fail BadSize { why: "'$input' is too large" } }
+            }
+        }
+    }
+    fail BadSize { why: "unknown unit '$unit' in '$input'; expected one of B, KB, MB, GB, TB, PB, KiB, MiB, GiB, TiB, PiB" }
+}
+
+/// Checks which options go together.
+priv fn check_relations(g: Given) fails { Refusal } {
+    let table = specs()
+    for (a, b) in [("glob", "iglob"), ("min-size", "suppress-size"), ("report-ignored", "pattern")] {
+        if !g.has(a) || !g.has(b) { continue }
+        let (first, second) = (shown_name(table, a), shown_name(table, b))
+        let with_pattern = if a == "glob" && g.has("pattern") { " --pattern <PATTERN>" } else { "" }
+        fail .Usage("error: the argument '$first' cannot be used with '$second'\n\nUsage: erd $first$with_pattern [DIR]...$TRY_HELP")
+    }
+    let missing: Vec<str> = []
+    let given: Vec<str> = []
+    for (a, b) in [
+        ("octal", "long"), ("time", "long"), ("time-format", "long"), ("glob", "pattern"), ("iglob", "pattern"),
+        ("file-type", "pattern"), ("no-git", "hidden"),
+    ] {
+        if !g.has(a) || g.has(b) { continue }
+        let name = shown_name(table, b)
+        if !missing.contains(name) { missing.push(name) }
+        given.push(shown_name(table, a))
+    }
+    if missing.is_empty() { return }
+    let list = ""
+    for m in missing { list.push("\n  $m") }
+    fail .Usage("error: the following required arguments were not provided:$list\n\nUsage: erd ${std.text.join(missing, " ")} ${std.text.join(given, " ")} [DIR]...$TRY_HELP")
+}
+
+priv fn shown_name(table: Vec<Spec>, long: str) -> str { match table.find_index({ s => s.long == long }) { .Some(k) => table[k].shown(), .None => "" } }
+
+priv fn to_depth(n: u64) -> u32 { if n >= NONE.to_u64() { NONE } else { n.to_u32() } }
+
+/// The options that the arguments `g`, merged with the configuration, select.
+pub fn Opts.from_given(move g: Given, default_threads: u64) -> Opts fails { Refusal } {
+    check_relations(g)?
+    let sort = g.number("sort", 4)
+    let o = Opts {
+        color: match g.number("color", 1) { 0 => COLOR_NONE, 1 => COLOR_AUTO, _ => COLOR_FORCE },
+        metric: match g.number("disk-usage", 1) { 0 => METRIC_LOGICAL, 1 => METRIC_PHYSICAL, 2 => METRIC_LINES, 3 => METRIC_WORDS, _ => METRIC_BLOCKS },
+        follow: g.has("follow"), classify: g.has("classify"), human: g.has("human"), no_ignore: g.has("no-ignore"),
+        icons: g.has("icons"), long: g.has("long"), group: g.has("group"), ino: g.has("ino"), nlink: g.has("nlink"), octal: g.has("octal"),
+        time: match g.number("time", 2) { 0 => BY_CREATED, 1 => BY_ACCESSED, _ => BY_MODIFIED },
+        time_format: g.number("time-format", 3).to_u8(),
+        level: to_depth(g.number("level", NONE.to_u64())),
+        traversal_depth: to_depth(g.number("traversal-depth", NONE.to_u64())),
+        pattern: g.text("pattern"), glob: g.has("glob"), iglob: g.has("iglob"),
+        file_type: g.number("file-type", 0).to_u8(),
+        prune: g.has("prune"),
+        sort: Sort {
+            by: match sort / 2 { 0 => BY_NAME, 1 => BY_NAME_CI, 2 => BY_SIZE, 3 => BY_ACCESSED, 4 => BY_CREATED, _ => BY_MODIFIED },
+            // Names go up, and everything else down, unless reversed.
+            descending: (sort >= 4) == (sort % 2 == 0),
+            dirs: g.number("dir-order", 0).to_u8(),
+        },
+        threads: g.number("threads", 0), si: g.number("unit", 0) == 1, same_fs: g.has("one-file-system"),
+        layout: g.number("layout", 0).to_u8(), hidden: g.has("hidden"),
+        exclude: g.exclude.clone(), include: g.include.clone(),
+        no_git: g.has("no-git"), dirs_only: g.has("dirs-only"), no_progress: g.has("no-progress"), no_report: g.has("no-report"),
+        report_ignored: g.has("report-ignored"), summarize: g.has("summarize"), suppress_size: g.has("suppress-size"), truncate: g.has("truncate"),
+    }
+    o.roots = g.dirs.clone()
+    if o.threads == 0 { o.threads = default_threads }
+    // More threads than the pool has are not of use.
+    o.threads = std.num.min(o.threads, 64)
+    if g.text("min-size") is .Some(text) {
+        let (value, has_unit) = try { parse_size(text)? } catch { BadSize { .. } => (0u64, false) }
+        if has_unit && o.metric != METRIC_LOGICAL && o.metric != METRIC_PHYSICAL {
+            let metric = match o.metric { METRIC_LINES => "line", METRIC_WORDS => "word", _ => "block" }
+            fail .Usage("error: invalid value for '--min-size <SIZE>': units are only supported with '--disk-usage logical' or 'physical'; give a bare number for '--disk-usage $metric'\n\nUsage: erdtree [OPTIONS] [DIR]...$TRY_HELP")
+        }
+        o.min_size = value
+    }
+    if o.suppress_size { o.metric = METRIC_NONE }
+    if o.summarize {
+        o.level = 0
+        o.no_report = true
+    }
+    o
+}

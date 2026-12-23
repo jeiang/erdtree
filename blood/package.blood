@@ -1,0 +1,30 @@
+Package {
+    name: "erd"
+    entry: "erd.main"
+    deps: [
+        Dep { name: "regex", source: .Blood },
+        Dep { name: "toml", source: .Blood },
+    ]
+    ffi: Ffi {
+        symbols: [
+            "getattrlistbulk",
+            "fstatfs",
+            "sysctlbyname",
+            "listxattr",
+            "openat",
+            "fstatat",
+            "fstat",
+            "fcntl",
+            "readlinkat",
+            "read",
+            "close",
+            "usleep",
+            "realpath",
+            "strerror",
+            "getpwuid",
+            "getgrgid",
+            "bcopy",
+            "strncpy",
+        ]
+    }
+}

@@ -1,0 +1,304 @@
+/// The columns of the long view: inode, permissions, link count, owner, group and time.
+namespace erd
+
+/// Seconds over which one UTC offset is reused, and how many such spans are remembered. No zone
+/// changes its offset twice within an hour.
+priv const SPAN: i64 = 3600
+priv const SPANS: u64 = 256
+/// An offset that changes within its span is looked up every time.
+priv const VARIES: i64 = 0x7fff_ffff_ffff_ffff
+
+pub struct Long {
+    pub group: bool
+    pub ino: bool
+    pub nlink: bool
+    pub octal: bool
+    pub time: u8
+    pub time_format: u8
+    pub color: bool
+    pub ino_width: u64
+    pub nlink_width: u64
+    pub owners: Owners
+    pub octal_esc: Esc
+    pub ino_esc: Esc
+    pub nlink_esc: Esc
+    pub owner_esc: Esc
+    pub group_esc: Esc
+    pub time_esc: Esc
+}
+
+/// The names of the owners and groups shown.
+pub struct Owners {
+    /// Index into `names` of each pair of user and group.
+    pub index: Map<u64, u32> = Map.new()
+    /// The names of the user and the group; dashes unless both have one.
+    pub names: Vec<(str, str)> = []
+    pub user_width: u64 = 0
+    pub group_width: u64 = 0
+}
+
+/// What one worker remembers from row to row.
+pub struct LongMemory {
+    /// Finished permission columns by mode and whether there are extended attributes.
+    perms: Vec<(u32, std.bytes.Bytes)> = []
+    spans: Vec<(i64, i64)> = []
+    /// The last timestamp written, as files next to each other often share one.
+    sec: i64 = 0
+    text: std.bytes.Bytes = std.bytes.Bytes.new()
+    owner: u64 = 0
+    owner_index: u32 = NONE
+}
+
+pub fn LongMemory.new() -> LongMemory { LongMemory {} }
+
+@inline
+priv fn owner_key(uid: u32, gid: u32) -> u64 { uid.to_u64() << 32 | gid.to_u64() }
+
+/// Resolves the owners of the entries `alive` (all of them if it is empty) down to `level`.
+pub fn Owners.of(c: Cols, alive: [bool], level: u32) -> Owners needs { Sys } {
+    let o = Owners { names: [("-", "-")] }
+    let last = NONE.to_u64()
+    for i in 0..c.uid.len() {
+        if c.depth[i] > level || alive.len() > 0 && !alive[i] { continue }
+        let key = owner_key(c.uid[i], c.gid[i])
+        if key == last || o.index.contains(key) { continue }
+        last = key
+        let user = user_name(c.uid[i])
+        let group = group_name(c.gid[i])
+        if user is .Some(u) && group is .Some(g) {
+            o.index.insert(key, o.names.len().to_u32())
+            o.user_width = std.num.max(o.user_width, u.len())
+            o.group_width = std.num.max(o.group_width, g.len())
+            o.names.push((u.clone(), g.clone()))
+        } else {
+            o.index.insert(key, 0)
+        }
+    }
+    o
+}
+
+pub fn Long.new(o: Opts, w: Widths, color: bool, move owners: Owners) -> Long {
+    Long {
+        group: o.group, ino: o.ino, nlink: o.nlink, octal: o.octal, time: o.time, time_format: o.time_format, color,
+        ino_width: digits(w.ino), nlink_width: digits(w.nlink.to_u64()), owners: move owners,
+        octal_esc: color_esc(color, 5, true), ino_esc: color_esc(color, 6, true), nlink_esc: color_esc(color, 1, true), owner_esc: color_esc(color, 6, true), group_esc: color_esc(color, 2, true), time_esc: color_esc(color, 5, true),
+    }
+}
+
+/// Appends the columns of entry `i`.
+pub fn Long.write(l: Long, c: Cols, i: u64, mut m: LongMemory, mut out: std.bytes.Bytes) needs { std.sys.Clock } {
+    if l.ino {
+        push_colored_number(mut out, c.ino[i], l.ino_width, l.ino_esc)
+        out.push_byte(' ')
+    }
+    l.write_perms(c.mode[i], c.flags[i] & HAS_XATTRS != 0, mut m, mut out)
+    out.push_byte(' ')
+    if l.nlink {
+        push_colored_number(mut out, c.nlink[i].to_u64(), l.nlink_width, l.nlink_esc)
+        out.push_byte(' ')
+    }
+    let key = owner_key(c.uid[i], c.gid[i])
+    if m.owner_index == NONE || m.owner != key {
+        m.owner = key
+        m.owner_index = l.owners.index.lookup(key) ?? 0
+    }
+    let names = l.owners.names[m.owner_index.to_u64()]
+    out.push_bytes(l.owner_esc.open)
+    push_padded(mut out, names.0, l.owners.user_width)
+    out.push_bytes(l.owner_esc.close)
+    out.push_byte(' ')
+    if l.group {
+        out.push_bytes(l.group_esc.open)
+        push_padded(mut out, names.1, l.owners.group_width)
+        out.push_bytes(l.group_esc.close)
+        out.push_byte(' ')
+    }
+    let t = match l.time {
+        BY_ACCESSED => c.accessed[i],
+        BY_CREATED => c.created[i],
+        _ => c.modified[i],
+    }
+    out.push_bytes(l.time_esc.open)
+    if !(t.ns != NO_STAMP && l.write_time(t.sec, mut m, mut out)) { push_padded(mut out, "-", time_width(l.time_format)) }
+    out.push_bytes(l.time_esc.close)
+}
+
+priv fn push_colored_number(mut out: std.bytes.Bytes, n: u64, width: u64, esc: Esc) {
+    out.push_bytes(esc.open)
+    push_number(mut out, n, width)
+    out.push_bytes(esc.close)
+}
+
+priv fn Long.write_perms(l: Long, mode: u16, xattrs: bool, mut m: LongMemory, mut out: std.bytes.Bytes) {
+    let key = mode.to_u32() << 1 | (if xattrs { 1 } else { 0 })
+    for p in m.perms {
+        if p.0 == key {
+            out.push_bytes(p.1)
+            return
+        }
+    }
+    let cell = std.bytes.Bytes.new()
+    if l.octal {
+        cell.push_bytes(l.octal_esc.open)
+        for shift in [9u16, 6, 3, 0] { cell.push_byte('0' + ((mode >> shift) & 7).to_u8()) }
+        cell.push_bytes(l.octal_esc.close)
+    } else {
+        for ch in symbolic(mode, xattrs) {
+            if l.color {
+                let esc = permission_style(ch).esc()
+                cell.push_bytes(esc.open)
+                cell.push_byte(ch)
+                cell.push_bytes(esc.close)
+            } else {
+                cell.push_byte(ch)
+            }
+        }
+    }
+    out.push_bytes(cell)
+    m.perms.push((key, move cell))
+}
+
+/// The style of a character of symbolic permissions.
+priv fn permission_style(ch: u8) -> Style {
+    match ch {
+        'd' => Style.basic(4, true),
+        'p' => Style.basic(3, false),
+        'r' => Style.basic(2, true),
+        'w' | 'c' | 'b' => Style.basic(3, true),
+        'l' | 'x' | 's' | 'S' | 't' | 'T' => Style.basic(1, true),
+        '@' => Style.basic(6, true),
+        ' ' => Style.basic(7, false),
+        _ => Style.basic(5, false),
+    }
+}
+
+/// `mode` as `ls -l` shows it, but with `.` for a file, and `@` for extended attributes at the end.
+priv fn symbolic(mode: u16, xattrs: bool) -> [u8; 11] {
+    let out: [u8; 11] = b"?----------"
+    out[0] = match kind_of_mode(mode) {
+        KIND_DIR => 'd',
+        KIND_FILE => '.',
+        KIND_SYMLINK => 'l',
+        KIND_FIFO => 'p',
+        KIND_SOCKET => 's',
+        KIND_CHAR => 'c',
+        KIND_BLOCK => 'b',
+        _ => '?',
+    }
+    for who in 0..3 {
+        let bits = mode >> (6 - 3 * who).to_u16()
+        let at = 1 + 3 * who
+        let special = (mode >> (11 - who).to_u16()) & 1 == 1
+        out[at] = if bits & 4 != 0 { 'r' } else { '-' }
+        out[at + 1] = if bits & 2 != 0 { 'w' } else { '-' }
+        let mark: u8 = if who == 2 { 't' } else { 's' }
+        out[at + 2] = if special { if bits & 1 != 0 { mark } else { mark - 32 } } else if bits & 1 != 0 { 'x' } else { '-' }
+    }
+    out[10] = if xattrs { '@' } else { ' ' }
+    out
+}
+
+priv fn time_width(format: u8) -> u64 {
+    match format { TIME_ISO => 19, TIME_ISO_STRICT => 25, TIME_SHORT => 12, _ => 15 }
+}
+
+/// Appends the time `sec` in the local time zone, right-aligned to the width of its format; false,
+/// appending nothing, when its year is beyond 32 bits.
+priv fn Long.write_time(l: Long, sec: i64, mut m: LongMemory, mut out: std.bytes.Bytes) -> bool needs { std.sys.Clock } {
+    if m.text.is_empty() || m.sec != sec {
+        let limit: i64 = 67_767_976_233_532_800
+        if sec < 0 - limit || sec > limit { return false }
+        let offset = m.offset_at(sec)
+        m.text.clear()
+        write_local(mut m.text, sec + offset, offset, l.time_format)
+        m.sec = sec
+    }
+    let width = time_width(l.time_format)
+    if m.text.len() < width { push_spaces(mut out, width - m.text.len()) }
+    out.push_bytes(m.text)
+    true
+}
+
+priv fn zone_offset(sec: i64) -> i64 needs { std.sys.Clock } {
+    // The clock counts nanoseconds in 64 bits; a time beyond that has the offset of the nearest one.
+    let near = std.num.clamp(sec, -9_223_372_036, 9_223_372_036)
+    try { std.sys.Clock.zone_offset(std.time.Timestamp { ns: near * 1_000_000_000 })? } catch { std.sys.IoError { .. } => 0 }
+}
+
+/// Seconds east of UTC at `sec`.
+priv fn LongMemory.offset_at(mut m: LongMemory, sec: i64) -> i64 needs { std.sys.Clock } {
+    let span = if sec >= 0 { sec / SPAN } else { (sec + 1) / SPAN - 1 }
+    if m.spans.is_empty() { m.spans = Vec.filled(SPANS, (std.i64.MIN, 0)) }
+    let slot = (span & (SPANS.to_i64() - 1)).to_u64()
+    if m.spans[slot].0 != span {
+        let first = zone_offset(span * SPAN)
+        m.spans[slot] = (span, if first == zone_offset(span * SPAN + SPAN - 1) { first } else { VARIES })
+    }
+    let got = m.spans[slot].1
+    if got == VARIES { zone_offset(sec) } else { got }
+}
+
+priv const MONTHS: str = "JanFebMarAprMayJunJulAugSepOctNovDec"
+
+/// Appends the time that is `local` seconds after the epoch on clocks `offset` seconds east of UTC.
+pub fn write_local(mut out: std.bytes.Bytes, local: i64, offset: i64, format: u8) {
+    let day = if local >= 0 { local / 86400 } else { (local + 1) / 86400 - 1 }
+    let second = (local - day * 86400).to_u64()
+    let (year, month, date) = civil(day)
+    let (h, m, s) = (second / 3600, second / 60 % 60, second % 60)
+    if format == TIME_DEFAULT {
+        push_pair(mut out, date)
+        out.push_byte(' ')
+        out.push_str_range(MONTHS, (month - 1) * 3, 3)
+        out.push_byte(' ')
+        push_pair(mut out, h)
+        out.push_byte(':')
+        push_pair(mut out, m)
+        out.push_byte(' ')
+        push_pair(mut out, ((year % 100 + 100) % 100).to_u64())
+        return
+    }
+    let abs = (if year < 0 { 0 - year } else { year }).to_u64()
+    if year < 0 { out.push_byte('-') } else if abs > 9999 { out.push_byte('+') }
+    if abs > 9999 {
+        out.push_u64(abs)
+    } else {
+        push_pair(mut out, abs / 100)
+        push_pair(mut out, abs % 100)
+    }
+    out.push_byte('-')
+    push_pair(mut out, month)
+    out.push_byte('-')
+    push_pair(mut out, date)
+    if format == TIME_SHORT { return }
+    out.push_byte(if format == TIME_ISO { ' ' } else { 'T' })
+    push_pair(mut out, h)
+    out.push_byte(':')
+    push_pair(mut out, m)
+    out.push_byte(':')
+    push_pair(mut out, s)
+    if format == TIME_ISO { return }
+    let east = (if offset < 0 { 0 - offset } else { offset }).to_u64()
+    out.push_byte(if offset < 0 { '-' } else { '+' })
+    push_pair(mut out, east / 3600)
+    out.push_byte(':')
+    push_pair(mut out, east / 60 % 60)
+    if east % 60 != 0 {
+        out.push_byte(':')
+        push_pair(mut out, east % 60)
+    }
+}
+
+/// Year, month and day of the month of the day `day` days after 1970-01-01.
+priv fn civil(day: i64) -> (i64, u64, u64) {
+    // Counts in eras of 400 years from 0000-03-01, so that leap days end a year.
+    let z = day + 719_468
+    let era = (if z >= 0 { z } else { z - 146_096 }) / 146_097
+    let doe = z - era * 146_097
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let date = doy - (153 * mp + 2) / 5 + 1
+    let month = if mp < 10 { mp + 3 } else { mp - 9 }
+    (yoe + era * 400 + (if month <= 2 { 1 } else { 0 }), month.to_u64(), date.to_u64())
+}

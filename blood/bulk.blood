@@ -1,0 +1,197 @@
+/// Reading a directory with `getattrlistbulk` (macOS): one call returns the names, types and
+/// metadata of many entries, so listing a directory needs no `lstat` per entry.
+///
+/// APFS answers from its own records without looking up a vnode, so an entry another file system is
+/// mounted on comes with the attributes of the directory below it, and nothing tells the two apart:
+/// the metadata of a directory is never taken from a bulk read.
+namespace erd
+
+/// Whether directories can be read in bulk.
+pub const HAS_BULK: bool = std.os.macos()
+
+/// The kind of a `vtype` of `getattrlistbulk`.
+priv fn kind_of_vtype(v: u32) -> u8 {
+    match v {
+        1 => KIND_FILE,
+        2 => KIND_DIR,
+        3 => KIND_BLOCK,
+        4 => KIND_CHAR,
+        5 => KIND_SYMLINK,
+        6 => KIND_SOCKET,
+        7 => KIND_FIFO,
+        _ => KIND_UNKNOWN,
+    }
+}
+
+@derive(Copy)
+@repr(C)
+pub struct AttrList {
+    pub bitmapcount: u16
+    pub reserved: u16
+    pub common: u32
+    pub vol: u32
+    pub dir: u32
+    pub file: u32
+    pub fork_: u32
+}
+
+priv const CMN_NAME: u32 = 0x1
+priv const CMN_OBJTYPE: u32 = 0x8
+priv const CMN_CRTIME: u32 = 0x200
+priv const CMN_MODTIME: u32 = 0x400
+priv const CMN_ACCTIME: u32 = 0x1000
+priv const CMN_OWNERID: u32 = 0x8000
+priv const CMN_GRPID: u32 = 0x1_0000
+priv const CMN_ACCESSMASK: u32 = 0x2_0000
+priv const CMN_FLAGS: u32 = 0x4_0000
+priv const CMN_FILEID: u32 = 0x200_0000
+priv const CMN_ERROR: u32 = 0x2000_0000
+priv const CMN_RETURNED: u32 = 0x8000_0000
+priv const FILE_LINKCOUNT: u32 = 0x1
+priv const FILE_ALLOCSIZE: u32 = 0x4
+priv const FILE_DATALENGTH: u32 = 0x200
+
+/// A data vault: `lstat` of it fails without an entitlement, a bulk read reports it.
+priv const UF_DATAVAULT: u32 = 0x80
+
+/// The attributes a bulk read asks for, so that a record gives the `fields` of an entry.
+/// `CMN_OBJTYPE` is always asked for: without it APFS answers as slowly as `lstat`.
+pub fn bulk_request(fields: Fields) -> AttrList {
+    let common = CMN_NAME | CMN_OBJTYPE | CMN_FLAGS | CMN_FILEID | CMN_ERROR | CMN_RETURNED
+    if fields.mode { common |= CMN_ACCESSMASK }
+    if fields.owner { common |= CMN_OWNERID | CMN_GRPID }
+    if fields.modified { common |= CMN_MODTIME }
+    if fields.accessed { common |= CMN_ACCTIME }
+    if fields.created { common |= CMN_CRTIME }
+    AttrList {
+        bitmapcount: 5, reserved: 0, common, vol: 0, dir: 0,
+        file: FILE_LINKCOUNT | FILE_ALLOCSIZE | FILE_DATALENGTH, fork_: 0,
+    }
+}
+
+/// One entry of a bulk read. The name is `raw[name..name + len]`, empty for an entry the kernel
+/// listed without a usable name.
+@derive(Copy)
+pub struct BulkEntry {
+    pub name: u64 = 0
+    pub len: u64 = 0
+    pub kind: u8 = KIND_UNKNOWN
+    /// Whether `meta` is what `lstat` gives; never for a directory.
+    pub known: bool = false
+    pub meta: Meta = Meta {}
+}
+
+/// Decodes the record at `at` of `raw`, a buffer a bulk read of `req` filled, into `e`, and returns
+/// where the next one starts. `dev` is the device of the directory. A record that does not fit the
+/// buffer ends the listing: the result is then `raw.len()`.
+pub fn bulk_decode(raw: [u8], at: u64, req: AttrList, dev: u64, mut e: BulkEntry) -> u64 {
+    e.len = 0
+    e.known = false
+    e.kind = KIND_UNKNOWN
+    if raw.len() - at < 24 { return raw.len() }
+    let size = std.bytes.load_u32_le(raw, at).to_u64()
+    if size < 24 || size > raw.len() - at { return raw.len() }
+    let end = at + size
+    let rec = raw[at..end]
+    let common = std.bytes.load_u32_le(rec, 4)
+    let file = std.bytes.load_u32_le(rec, 16)
+    let q: u64 = 24
+
+    // Only a record whose attributes could not be read has an error, and it holds just the name.
+    let failed = false
+    if common & CMN_ERROR != 0 {
+        if size - q < 4 { return end }
+        failed = std.bytes.load_u32_le(rec, q) != 0
+        q += 4
+    }
+
+    if common & CMN_NAME == 0 || size - q < 8 { return end }
+    let off = q + std.bytes.load_u32_le(rec, q).to_u64()
+    let len = std.bytes.load_u32_le(rec, q + 4).to_u64()
+    if off > size || len > size - off || len == 0 { return end }
+    q += 8
+    // The length counts the NUL.
+    len = if rec[off + len - 1] == 0 { len - 1 } else { len }
+    e.name = at + off
+    e.len = len
+    if failed { return end }
+
+    if common & CMN_OBJTYPE == 0 || size - q < 4 { return end }
+    e.kind = kind_of_vtype(std.bytes.load_u32_le(rec, q))
+    q += 4
+    // A directory needs nothing more, and other entries only when every attribute is there.
+    if e.kind == KIND_DIR || e.kind == KIND_UNKNOWN || common & req.common != req.common & ~CMN_ERROR || file != req.file { return end }
+
+    let wanted = bulk_body_len(req)
+    if size - q < wanted { return end }
+    let m = Meta { kind: e.kind, dev }
+    if common & CMN_CRTIME != 0 {
+        m.created = load_stamp(rec, q)
+        q += 16
+    }
+    if common & CMN_MODTIME != 0 {
+        m.modified = load_stamp(rec, q)
+        q += 16
+    }
+    if common & CMN_ACCTIME != 0 {
+        m.accessed = load_stamp(rec, q)
+        q += 16
+    }
+    if common & CMN_OWNERID != 0 {
+        m.uid = std.bytes.load_u32_le(rec, q)
+        m.gid = std.bytes.load_u32_le(rec, q + 4)
+        q += 8
+    }
+    if common & CMN_ACCESSMASK != 0 {
+        m.mode = std.bytes.load_u32_le(rec, q).to_u16()
+        q += 4
+        // The mode must agree with the type.
+        if kind_of_mode(m.mode) != e.kind { return end }
+    }
+    let flags = std.bytes.load_u32_le(rec, q)
+    m.ino = std.bytes.load_u64_le(rec, q + 4)
+    m.nlink = std.num.min(std.bytes.load_u32_le(rec, q + 12), 0xffff)
+    m.blocks = (std.bytes.load_u64_le(rec, q + 16) + (BLOCK_BYTES - 1)) / BLOCK_BYTES
+    m.size = std.bytes.load_u64_le(rec, q + 24)
+    e.known = flags & UF_DATAVAULT == 0
+    e.meta = m
+    end
+}
+
+/// Bytes the attributes after the type take in a complete record of a file.
+priv fn bulk_body_len(req: AttrList) -> u64 {
+    let n: u64 = 32
+    if req.common & CMN_CRTIME != 0 { n += 16 }
+    if req.common & CMN_MODTIME != 0 { n += 16 }
+    if req.common & CMN_ACCTIME != 0 { n += 16 }
+    if req.common & CMN_OWNERID != 0 { n += 8 }
+    if req.common & CMN_ACCESSMASK != 0 { n += 4 }
+    n
+}
+
+priv fn load_stamp(rec: [u8], q: u64) -> Stamp {
+    Stamp { sec: std.bytes.load_u64_le(rec, q).to_i64(), ns: std.bytes.load_u64_le(rec, q + 8).to_u32() }
+}
+
+/// Reads the next entries of the directory open as `fd` into `buf`; zero is its end.
+pub fn bulk_read(fd: i32, req: AttrList, mut buf: [u8]) -> u64 needs { Sys } fails { std.os.Errno } {
+    let list = req
+    loop {
+        let n = try {
+            if std.os.target() is .MacOs { Sys.getattrlistbulk(fd, mut list, mut buf, 0)? } else { 0 }
+        } catch {
+            std.os.Errno { code } => if code == std.os.EINTR { continue } else { fail std.os.Errno { code } },
+        }
+        return n.to_u64()
+    }
+}
+
+/// Whether the file open as `fd` is on an APFS volume, whose bulk reads agree with `lstat`.
+pub fn is_apfs(fd: i32) -> bool needs { Sys } {
+    let buf: Vec<u8> = Vec.zeroed_u8(4096)
+    if std.os.target() is .MacOs {
+        if Sys.fstatfs(fd, mut buf.slice_mut(0, 4096)) != 0 { return false }
+    }
+    // `f_fstypename` of `struct statfs`.
+    buf.view_of()[72..77].eq(b"apfs\x00")
+}

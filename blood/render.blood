@@ -1,0 +1,409 @@
+/// Writes the rows of a tree. Rows are formatted by several workers in parts and written in order.
+namespace erd
+
+/// Rows per part, about 100 KB of output.
+priv const PART: u64 = 1024
+/// Up to this many rows are formatted by one worker.
+priv const SOLO_ROWS: u64 = 4096
+
+priv const BLANK: str = "   "
+
+/// The pieces branches are drawn with, colored or not.
+pub struct Glyphs {
+    pub line: std.bytes.Bytes
+    pub child: std.bytes.Bytes
+    pub last_down: std.bytes.Bytes
+    pub last_up: std.bytes.Bytes
+}
+
+// How sizes are shown.
+priv const SIZE_NONE: u8 = 0
+priv const SIZE_BYTES: u8 = 1
+priv const SIZE_HUMAN: u8 = 2
+priv const SIZE_BLOCKS: u8 = 3
+priv const SIZE_COUNT: u8 = 4
+
+/// Everything that is decided before the first row.
+pub struct RowFormat {
+    pub layout: u8
+    pub icons: bool
+    pub classify: bool
+    pub color: bool
+    pub follow: bool
+    /// The width rows are cut to; 0 without.
+    pub cut: u64
+    size_kind: u8
+    limits: [u64; 4]
+    units: [str; 6]
+    size_width: u64
+    unit_width: u64
+    /// By unit.
+    size_esc: Vec<Esc>
+    missing_esc: Esc
+    arrow: Esc
+    /// The style of each name, as it is and in bold.
+    plain: Vec<Esc>
+    bold: Vec<Esc>
+    branches: Glyphs
+    /// Of followed symlinks and what is below them.
+    link_branches: Glyphs
+    long: Option<Long>
+    /// For the flat layouts, the path of each directory below the root, and a slash.
+    paths: std.bytes.Bytes
+    path_of: Vec<(u32, u32)>
+}
+
+/// What one worker remembers from row to row.
+pub struct RowMemory {
+    pub long: LongMemory = LongMemory.new()
+    /// The ancestors of the last row below the root, whether each is drawn with the link glyphs,
+    /// and where its part of `bytes` ends.
+    chain: Vec<u32> = []
+    inside: Vec<bool> = []
+    ends: Vec<u64> = []
+    bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    fresh: Vec<u32> = []
+}
+
+pub fn RowMemory.new() -> RowMemory { RowMemory {} }
+
+priv fn Glyphs.new(color: bool, code: u8) -> Glyphs {
+    let esc = color_esc(color, code, false)
+    Glyphs {
+        line: painted(esc, "\u{2502}  "), child: painted(esc, "\u{251c}\u{2500} "),
+        last_down: painted(esc, "\u{2514}\u{2500} "), last_up: painted(esc, "\u{250c}\u{2500} "),
+    }
+}
+
+priv fn painted(esc: Esc, s: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(esc.open)
+    out.push_str(s)
+    out.push_bytes(esc.close)
+    out
+}
+
+/// The width of the widest human-readable number, given the sizes in `w`.
+priv fn human_width(w: Widths, limits: [u64; 4]) -> u64 {
+    let widest: u64 = 0
+    for unit in 0..5 {
+        // The largest size in this unit: that below the next unit, unless it is below this one too.
+        let size = if unit < 4 { w.below[unit] } else { w.size + 1 }
+        let least = if unit == 0 { 0 } else { limits[unit - 1] }
+        if size == 0 || size - 1 < least { continue }
+        let v = size - 1
+        widest = std.num.max(widest, if unit == 0 { digits(v) } else { digits(tenths(v, least) / 10) + 2 })
+    }
+    widest
+}
+
+pub fn RowFormat.new(t: Tree, o: Opts, colors: Option<LsColors>, move owners: Owners, cut: u64) -> RowFormat {
+    let color = colors is .Some(_)
+    let limits = unit_limits(o.si)
+    let kind = if t.widths.size == NO_SIZE { SIZE_NONE }
+        else if o.metric == METRIC_BLOCKS { SIZE_BLOCKS }
+        else if o.metric >= METRIC_LINES { SIZE_COUNT }
+        else if o.human { SIZE_HUMAN }
+        else { SIZE_BYTES }
+    let f = RowFormat {
+        layout: o.layout, icons: o.icons, classify: o.classify, color, follow: o.follow, cut,
+        size_kind: kind, limits, units: if o.si { SI_UNITS } else { BIN_UNITS },
+        size_width: if kind == SIZE_NONE { 0 } else if kind == SIZE_HUMAN { human_width(t.widths, limits) } else { digits(t.widths.size) },
+        unit_width: if kind == SIZE_BYTES { 1 } else if kind == SIZE_HUMAN { if o.si { 2 } else { 3 } } else { 0 },
+        size_esc: [color_esc(color, 6, true), color_esc(color, 3, true), color_esc(color, 2, true), color_esc(color, 1, true), color_esc(color, 4, true)],
+        missing_esc: color_esc(color, 5, false), arrow: color_esc(color, 1, false), plain: [], bold: [],
+        branches: Glyphs.new(color, 5), link_branches: Glyphs.new(color, 1),
+        long: if o.long { .Some(Long.new(o, t.widths, color, move owners)) } else { .None },
+        paths: std.bytes.Bytes.new(), path_of: [],
+    }
+    if colors is .Some(c) {
+        for s in c.styles {
+            f.plain.push(s.esc())
+            // A plain style does not become bold.
+            f.bold.push(if s.is_plain() { s.esc() } else { s.bold().esc() })
+        }
+    }
+    if o.layout == LAYOUT_FLAT || o.layout == LAYOUT_IFLAT { f.fill_paths(t, o.level) }
+    f
+}
+
+/// Builds the paths of the directories shown, each from that of its parent.
+priv fn RowFormat.fill_paths(mut f: RowFormat, t: Tree, level: u32) {
+    f.path_of = Vec.filled(t.cols.len(), (0, 0))
+    for id in t.order {
+        let i = id.to_u64()
+        let kind = t.cols.flags[i]
+        if id == t.root || t.cols.depth[i] >= level || kind & KIND_MASK != KIND_DIR && kind & IS_LINK == 0 { continue }
+        let (from, to) = f.path_of[t.parent[i].to_u64()]
+        let start = f.paths.len()
+        f.paths.resize(start + (to - from).to_u64(), 0)
+        f.paths.copy_within(start, from.to_u64(), (to - from).to_u64())
+        push_name(mut f.paths, t.cols.name(i))
+        f.paths.push_byte('/')
+        f.path_of[i] = (start.to_u32(), f.paths.len().to_u32())
+    }
+}
+
+/// Appends the size of entry `i`, or the placeholder.
+priv fn RowFormat.write_size(f: RowFormat, size: u64, mut out: std.bytes.Bytes) {
+    if size == NO_SIZE {
+        let width = f.size_width + (if f.unit_width > 0 { f.unit_width + 1 } else { 0 })
+        out.push_bytes(f.missing_esc.open)
+        push_padded(mut out, "-", width)
+        out.push_bytes(f.missing_esc.close)
+        return
+    }
+    let unit = match f.size_kind {
+        SIZE_COUNT => 0,
+        SIZE_BLOCKS => unit_of(size.saturating_mul(BLOCK_BYTES), f.limits),
+        _ => unit_of(size, f.limits),
+    }
+    let esc = f.size_esc[unit]
+    out.push_bytes(esc.open)
+    if f.size_kind == SIZE_HUMAN && unit > 0 {
+        let n = tenths(size, f.limits[unit - 1])
+        push_number(mut out, n / 10, f.size_width - 2)
+        out.push_byte('.')
+        out.push_byte('0' + (n % 10).to_u8())
+    } else {
+        push_number(mut out, size, f.size_width)
+    }
+    if f.unit_width > 0 {
+        out.push_byte(' ')
+        push_padded(mut out, f.units[if f.size_kind == SIZE_HUMAN { unit } else { 0 }], f.unit_width)
+    }
+    out.push_bytes(esc.close)
+}
+
+priv fn RowFormat.glyphs(f: RowFormat, inside: bool) -> view Glyphs { if inside { f.link_branches } else { f.branches } }
+
+/// Appends the branches in front of entry `id`. Those of its ancestors are kept from row to row, so
+/// only what changed since the last row is built.
+priv fn RowFormat.write_branches(f: RowFormat, t: Tree, id: u32, mut m: RowMemory, mut out: std.bytes.Bytes) {
+    let depth = t.cols.depth[id.to_u64()].to_u64()
+    if depth == 0 { return }
+    m.fresh.clear()
+    let at = t.parent[id.to_u64()]
+    let k = depth - 1
+    while k > 0 && !(k <= m.chain.len() && m.chain[k - 1] == at) {
+        m.fresh.push(at)
+        at = t.parent[at.to_u64()]
+        k -= 1
+    }
+    m.chain.truncate(k)
+    m.inside.truncate(k)
+    m.ends.truncate(k)
+    m.bytes.truncate(if k == 0 { 0 } else { m.ends[k - 1] })
+    let inside = k > 0 && m.inside[k - 1]
+    for j in 0..m.fresh.len() {
+        let a = m.fresh[m.fresh.len() - 1 - j]
+        let flags = t.cols.flags[a.to_u64()]
+        inside = inside || f.follow && flags & IS_LINK != 0
+        if flags & IS_LAST != 0 { m.bytes.push_str(BLANK) } else { m.bytes.push_bytes(f.glyphs(inside).line) }
+        m.chain.push(a)
+        m.inside.push(inside)
+        m.ends.push(m.bytes.len())
+    }
+    out.push_bytes(m.bytes)
+    let flags = t.cols.flags[id.to_u64()]
+    let g = f.glyphs(inside || f.follow && flags & IS_LINK != 0)
+    out.push_bytes(if flags & IS_LAST == 0 { g.child } else if f.layout == LAYOUT_INVERTED { g.last_down } else { g.last_up })
+}
+
+/// Appends the row of entry `id`.
+pub fn RowFormat.write_row(f: RowFormat, t: Tree, id: u32, mut m: RowMemory, mut out: std.bytes.Bytes) needs { std.sys.Clock } {
+    let i = id.to_u64()
+    let start = out.len()
+    let flat = f.layout == LAYOUT_FLAT || f.layout == LAYOUT_IFLAT
+    let size = t.cols.size[i]
+    if f.long is .Some(l) {
+        l.write(t.cols, i, mut m.long, mut out)
+        if flat && f.size_kind != SIZE_NONE { out.push_str(BLANK) } else if !flat { out.push_byte(' ') }
+    }
+    if f.size_kind != SIZE_NONE { f.write_size(size, mut out) }
+    if !flat {
+        out.push_byte(' ')
+        f.write_branches(t, id, mut m, mut out)
+    } else if f.long is .Some(_) {
+        out.push_byte(' ')
+    } else if f.size_kind != SIZE_NONE {
+        out.push_str(BLANK)
+    }
+
+    let name = t.cols.name(i)
+    let flags = t.cols.flags[i]
+    let target: Option<[u8]> = if flags & IS_LINK != 0 { t.link_target(id) } else { .None }
+    let style: u64 = if f.color { t.cols.style[i].to_u64() } else { 0 }
+    if f.icons {
+        let (glyph, color) = icon_of(flags & KIND_MASK, target, name)
+        if !f.color {
+            out.push_str(glyph)
+        } else if color == FILE_STYLE {
+            out.push_bytes(f.bold[style].open)
+            out.push_str(glyph)
+            out.push_bytes(f.bold[style].close)
+        } else {
+            out.push_str("\u{1b}[38;5;")
+            out.push_u64(color.to_u64())
+            out.push_byte('m')
+            out.push_str(glyph)
+            out.push_str("\u{1b}[0m")
+        }
+        out.push_byte(' ')
+    }
+
+    // Links and flat rows are not bold.
+    let light = flat || target is .Some(_)
+    if f.color { out.push_bytes(if light { f.plain[style].open } else { f.bold[style].open }) }
+    if flat && id != t.root {
+        let (from, to) = f.path_of[t.parent[i].to_u64()]
+        out.push_bytes(f.paths.view_range(from.to_u64(), to.to_u64()))
+    }
+    push_name(mut out, name)
+    if f.color { out.push_bytes(if light { f.plain[style].close } else { f.bold[style].close }) }
+    if f.classify { push_indicator(mut out, flags, t.cols.mode[i]) }
+    if !flat && target is .Some(path) {
+        out.push_byte(' ')
+        out.push_bytes(f.arrow.open)
+        out.push_str("\u{2192} ")
+        push_name(mut out, path)
+        out.push_bytes(f.arrow.close)
+    }
+    if f.cut > 0 { cut_row(mut out, start, f.cut) }
+    out.push_byte('\n')
+}
+
+/// Appends the mark `ls -F` puts after the name of an entry of its kind.
+priv fn push_indicator(mut out: std.bytes.Bytes, flags: u8, mode: u16) {
+    if flags & IS_LINK != 0 {
+        out.push_byte('@')
+        return
+    }
+    match flags & KIND_MASK {
+        KIND_DIR => out.push_byte('/'),
+        KIND_FIFO => out.push_byte('|'),
+        KIND_SOCKET => out.push_byte('='),
+        KIND_FILE => if mode & 0x49 != 0 { out.push_byte('*') },
+        _ => (),
+    }
+}
+
+/// Cuts the row that starts at `start` to `width` characters, not counting escape sequences, and
+/// closes a style the cut leaves open.
+pub fn cut_row(mut out: std.bytes.Bytes, start: u64, width: u64) {
+    let n: u64 = 0
+    let open = false
+    let i = start
+    while i < out.len() && n < width {
+        if out.byte(i) == 0x1b {
+            let end = std.bytes.find_byte(out, i, out.len(), 'm')
+            if end == out.len() { break }
+            open = !open
+            i = end + 1
+        } else {
+            i += 1
+            while i < out.len() && out.byte(i) & 0xc0 == 0x80 { i += 1 }
+            n += 1
+        }
+    }
+    out.truncate(i)
+    if open { out.push_str("\u{1b}[0m") }
+}
+
+/// Appends the rows `from..to` of `ids`, which the regular and flat layouts show in reverse.
+priv fn write_part(f: RowFormat, t: Tree, ids: [u32], from: u64, to: u64, mut m: RowMemory, mut out: std.bytes.Bytes) needs { std.sys.Clock } {
+    let down = f.layout == LAYOUT_INVERTED || f.layout == LAYOUT_IFLAT
+    for k in from..to { f.write_row(t, ids[if down { k } else { ids.len() - 1 - k }], mut m, mut out) }
+}
+
+/// Writes the rows of the entries `ids` after what `out` holds already. Short output stays in `out`.
+pub fn write_rows(f: RowFormat, t: Tree, ids: [u32], threads: u64, mut out: std.bytes.Bytes)
+    needs { std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError }
+{
+    let n = ids.len()
+    let parts = (n + PART - 1) / PART
+    if threads < 2 || n <= SOLO_ROWS {
+        let m = RowMemory.new()
+        for k in 0..parts {
+            write_part(f, t, ids, k * PART, std.num.min((k + 1) * PART, n), mut m, mut out)
+            if out.len() >= 65536 {
+                std.sys.Stdio.write_out(out)?
+                out.clear()
+            }
+        }
+        return
+    }
+    if out.len() > 0 {
+        std.sys.Stdio.write_out(out)?
+        out.clear()
+    }
+    // A worker takes a buffer before a part, so the oldest part that is not written always has one,
+    // and the buffers bound the memory of output that waits.
+    let free: std.sync.Channel<std.bytes.Bytes> = std.sync.Channel.new(0)
+    for _ in 0..threads * 3 { let _ = free.send(move std.bytes.Bytes.new()) }
+    let done: std.sync.Channel<(u64, std.bytes.Bytes)> = std.sync.Channel.new(0)
+    let next = std.sync.Atomic.new(0u64)
+    let result: Result<(), std.sys.IoError> = .Ok(())
+    scope {
+        let workers = fork {
+            std.tasks.run_workers<()>(threads) { _ => format_parts(f, t, ids, parts, next, free, done) }
+        }
+        result = try { .Ok(write_in_order(parts, free, done)?) } catch { std.sys.IoError { path, kind } => .Err(std.sys.IoError { path, kind }) }
+        free.close()
+        let _ = std.tasks.Task.join_ok(move workers)
+    }
+    std.sync.Channel.release(move free)
+    std.sync.Channel.release(move done)
+    result?
+}
+
+priv fn format_parts(
+    f: RowFormat, t: Tree, ids: [u32], parts: u64, next: std.sync.Atomic<u64>,
+    free: std.sync.Channel<std.bytes.Bytes>, done: std.sync.Channel<(u64, std.bytes.Bytes)>,
+) needs { std.sys.Clock } {
+    let m = RowMemory.new()
+    loop {
+        let buf = try { free.recv()? } catch { std.sync.ChannelClosed {} => return }
+        let k = next.fetch_add(1, std.sync.Ordering.Relaxed)
+        if k >= parts { return }
+        buf.clear()
+        write_part(f, t, ids, k * PART, std.num.min((k + 1) * PART, ids.len()), mut m, mut buf)
+        let _ = done.send(move (k, move buf))
+    }
+}
+
+priv fn write_in_order(parts: u64, free: std.sync.Channel<std.bytes.Bytes>, done: std.sync.Channel<(u64, std.bytes.Bytes)>)
+    needs { std.sys.Stdio } fails { std.sys.IoError }
+{
+    let waiting: Map<u64, std.bytes.Bytes> = Map.new()
+    for want in 0..parts {
+        let buf = loop {
+            if waiting.remove(want) is .Some(b) { break b.clone() }
+            let (k, b) = try { done.recv()? } catch { std.sync.ChannelClosed {} => return }
+            if k == want { break b }
+            waiting.insert(k, move b)
+        }
+        std.sys.Stdio.write_out(buf)?
+        let _ = free.send(move buf)
+    }
+}
+
+/// Appends the summary line for `c`, if it counts anything.
+pub fn write_count(mut out: std.bytes.Bytes, c: FileCount) {
+    if c.is_empty() { return }
+    out.push_byte('\n')
+    let start = out.len()
+    push_count(mut out, start, c.dirs, "directory", "directories")
+    push_count(mut out, start, c.files, "file", "files")
+    push_count(mut out, start, c.links, "link", "links")
+    push_count(mut out, start, c.ignored, "ignored", "ignored")
+    out.push_byte('\n')
+}
+
+priv fn push_count(mut out: std.bytes.Bytes, start: u64, n: u64, one: str, many: str) {
+    if n == 0 { return }
+    if out.len() > start { out.push_str(", ") }
+    out.push_u64(n)
+    out.push_byte(' ')
+    out.push_str(if n == 1 { one } else { many })
+}

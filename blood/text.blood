@@ -1,0 +1,78 @@
+/// Building blocks of the output: numbers, padding, sizes and names.
+namespace erd
+
+pub fn digits(n: u64) -> u64 {
+    let d: u64 = 1
+    let rest = n / 10
+    while rest > 0 {
+        d += 1
+        rest /= 10
+    }
+    d
+}
+
+pub fn push_spaces(mut out: std.bytes.Bytes, n: u64) { out.resize(out.len() + n, ' ') }
+
+/// Appends `n` right-aligned to `width`.
+pub fn push_number(mut out: std.bytes.Bytes, n: u64, width: u64) {
+    let len = digits(n)
+    if len < width { push_spaces(mut out, width - len) }
+    out.push_u64(n)
+}
+
+/// Appends `s` right-aligned to `width` characters.
+pub fn push_padded(mut out: std.bytes.Bytes, s: str, width: u64) {
+    let bytes: [u8] = s
+    let len: u64 = 0
+    for b in bytes { if b & 0xc0 != 0x80 { len += 1 } }
+    if len < width { push_spaces(mut out, width - len) }
+    out.push_str(s)
+}
+
+/// Appends `n`, which is below 100, as two digits.
+pub fn push_pair(mut out: std.bytes.Bytes, n: u64) {
+    out.push_byte('0' + (n / 10 % 10).to_u8())
+    out.push_byte('0' + (n % 10).to_u8())
+}
+
+/// Appends `name` with what is not UTF-8 replaced by U+FFFD.
+@inline
+pub fn push_name(mut out: std.bytes.Bytes, name: [u8]) {
+    if name.is_ascii() || name.is_valid_utf8() { out.push_bytes(name) } else { out.push_str(std.text.from_utf8_lossy(name)) }
+}
+
+pub const BIN_UNITS: [str; 6] = ["B", "KiB", "MiB", "GiB", "TiB", "PiB"]
+pub const SI_UNITS: [str; 6] = ["B", "KB", "MB", "GB", "TB", "PB"]
+
+/// The value of unit `k` of `BIN_UNITS` or `SI_UNITS`.
+pub fn unit_base(si: bool, k: u64) -> u64 {
+    let v: u64 = 1
+    for _ in 0..k { v *= if si { 1000 } else { 1024 } }
+    v
+}
+
+/// The least sizes of the units above bytes that sizes are shown in.
+pub fn unit_limits(si: bool) -> [u64; 4] { [unit_base(si, 1), unit_base(si, 2), unit_base(si, 3), unit_base(si, 4)] }
+
+/// The largest unit, up to tera, that `size` reaches.
+@inline
+pub fn unit_of(size: u64, limits: [u64; 4]) -> u64 {
+    if size < limits[0] { return 0 }
+    if size < limits[1] { return 1 }
+    if size < limits[2] { return 2 }
+    if size < limits[3] { 3 } else { 4 }
+}
+
+/// `size / base` in tenths, rounded as printing the quotient with one decimal rounds it: the exact
+/// value of the floating-point number, with ties to even.
+pub fn tenths(size: u64, base: u64) -> u64 {
+    let bits = (size.to_f64() / base.to_f64()).to_bits()
+    let mantissa = bits & 0xf_ffff_ffff_ffff | 0x10_0000_0000_0000
+    // The quotient is at least 1 and below 2^52, so this is above 0.
+    let shift = 1075 - (bits >> 52)
+    let scaled = mantissa * 10
+    let n = scaled >> shift
+    let rest = scaled - (n << shift)
+    let half: u64 = 1 << (shift - 1)
+    if rest > half || rest == half && n & 1 == 1 { n + 1 } else { n }
+}

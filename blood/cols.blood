@@ -1,0 +1,89 @@
+/// What the walk collects, as one array per attribute. Each worker fills its own columns; they are
+/// joined after the walk. Columns only some options need stay empty without them.
+namespace erd
+
+/// The size of an entry without one.
+pub const NO_SIZE: u64 = 0xffff_ffff_ffff_ffff
+/// An index that is no entry: the parent of the root.
+pub const NONE: u32 = 0xffff_ffff
+
+/// Besides its kind, `flags` tells that an entry is a symlink, followed or not...
+pub const IS_LINK: u8 = 16
+/// ...and that it has extended attributes.
+pub const HAS_XATTRS: u8 = 32
+
+// What the size of an entry is.
+pub const METRIC_NONE: u8 = 0
+pub const METRIC_LOGICAL: u8 = 1
+pub const METRIC_PHYSICAL: u8 = 2
+pub const METRIC_BLOCKS: u8 = 3
+pub const METRIC_LINES: u8 = 4
+pub const METRIC_WORDS: u8 = 5
+
+/// An entry of the columns of one worker.
+@derive(Copy, Eq)
+pub struct NodeRef {
+    pub sink: u32
+    pub index: u32
+}
+
+/// The entries from `start` up to the next run have the parent `parent`.
+@derive(Copy)
+pub struct ParentRun {
+    pub start: u32
+    pub parent: NodeRef
+}
+
+/// An entry whose inode may have other names, with the identity of the inode.
+@derive(Copy)
+pub struct Linked {
+    pub node: u32
+    pub dev: u64
+    pub ino: u64
+}
+
+/// The target of the symlink `node`, in `targets`.
+@derive(Copy)
+pub struct LinkAt {
+    pub node: u32
+    pub start: u32
+    pub end: u32
+}
+
+pub struct Cols {
+    pub names: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// Where the name of each entry ends in `names`; it starts where the one before it ends.
+    pub name_end: Vec<u32> = []
+    /// Distance from the root.
+    pub depth: Vec<u32> = []
+    /// The kind of the entry, or of the target of a followed symlink, with `IS_LINK` and
+    /// `HAS_XATTRS`.
+    pub flags: Vec<u8> = []
+    pub size: Vec<u64> = []
+    pub runs: Vec<ParentRun> = []
+    pub linked: Vec<Linked> = []
+    pub links: Vec<LinkAt> = []
+    pub targets: std.bytes.Bytes = std.bytes.Bytes.new()
+    pub mode: Vec<u16> = []
+    pub ino: Vec<u64> = []
+    pub nlink: Vec<u32> = []
+    pub uid: Vec<u32> = []
+    pub gid: Vec<u32> = []
+    pub modified: Vec<Stamp> = []
+    pub accessed: Vec<Stamp> = []
+    pub created: Vec<Stamp> = []
+    /// Index of the style of the name, with color.
+    pub style: Vec<u16> = []
+    /// Entries of walked directories that were skipped.
+    pub ignored: u64 = 0
+}
+
+pub fn Cols.new() -> Cols { Cols {} }
+
+pub fn Cols.len(c: Cols) -> u64 { c.name_end.len() }
+
+@inline
+pub fn Cols.name(c: Cols, i: u64) -> [u8] {
+    let start = if i == 0 { 0 } else { c.name_end[i - 1].to_u64() }
+    c.names.view_of()[start..c.name_end[i].to_u64()]
+}

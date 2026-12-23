@@ -1,0 +1,175 @@
+/// `erd`: prints the entries of directories as trees, with their sizes.
+namespace erd
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, Sys, std.tasks.Tasks = std.tasks.PoolTasks } {
+        try {
+            run()?
+            0
+        } catch {
+            // A closed output, as in `erd | head`, is not worth reporting.
+            std.sys.IoError { kind, .. } => if kind is .BrokenPipe { 0 } else {
+                std.sys.Stdio.eprintln("erd: ${io_message(kind)}")
+                1
+            },
+            Refusal.Shown(text) => {
+                let _ = try std.sys.Stdio.write_out(text)
+                0
+            },
+            Refusal.Usage(text) => {
+                std.sys.Stdio.eprintln(text)
+                2
+            },
+            Refusal.Failed(text) => {
+                std.sys.Stdio.eprintln("erd: $text")
+                1
+            },
+        }
+    }
+}
+
+priv fn io_message(kind: std.sys.IoKind) -> str needs { Sys } { if kind is .Other { code } { errno_message(code) } else { "$kind" } }
+
+/// The options of the command line, with those it leaves out from the configuration file.
+priv fn read_options() -> Opts needs { std.sys.Env, Sys, std.os.Libc } fails { Refusal } {
+    let given = parse_args(std.os.args_bytes())?
+    if !given.has("no-config") {
+        let table = given.text("config")
+        match config_args(table)? {
+            .Some(args) => {
+                let config = try { parse_args(args)? } catch {
+                    Refusal.Usage(text) | Refusal.Shown(text) | Refusal.Failed(text) => fail .Failed("A configuration file was found but failed to parse: $text"),
+                }
+                given.or_else(config)
+            },
+            .None => if table is .Some(_) { fail .Failed("'--config' was specified but a `.erdtree.toml` file could not be found") },
+        }
+    }
+    Opts.from_given(move given, default_threads())?
+}
+
+priv fn run() needs { std.sys.Stdio, std.sys.Env, std.sys.Clock, Sys, std.os.Libc, std.tasks.Tasks } fails { Refusal, std.sys.IoError } {
+    let o = read_options()?
+    if o.roots.is_empty() { o.roots.push(std.bytes.Bytes.from_vec(b".")) }
+    let plain = o.color == COLOR_NONE || o.color == COLOR_AUTO && (env_path("NO_COLOR") is .Some(_) || !std.sys.Stdio.is_tty(1))
+    let colors: Option<LsColors> = if plain { .None } else { .Some(LsColors.new(ls_colors())) }
+
+    let wall = std.sys.Clock.wall().ns
+    let now = Stamp { sec: wall / 1_000_000_000, ns: (wall % 1_000_000_000).to_u32() }
+    let limits: Option<[u64; 4]> = if o.human { .Some(unit_limits(o.si)) } else { .None }
+    let trees: Vec<Tree> = []
+    for root in o.roots {
+        let plan = plan_walk(o, root, colors)?
+        trees.push(Tree.build(move walk(plan), o, now, limits))
+    }
+    if o.level != 0 && trees.all({ t => t.stump }) { fail .Failed("No entries to show with given arguments.") }
+
+    let cut: u64 = if o.truncate { terminal_width() } else { 0 }
+    let out = std.bytes.Bytes.new()
+    let count = FileCount {}
+    for k in 0..trees.len() {
+        if k > 0 && !o.summarize { out.push_byte('\n') }
+        let t = trees[k]
+        count = count.plus(t.count)
+        let owners = if o.long { Owners.of(t.cols, [], o.level) } else { Owners {} }
+        let format = RowFormat.new(t, o, colors, move owners, cut)
+        let ids = if o.layout == LAYOUT_FLAT || o.layout == LAYOUT_IFLAT { t.flat_order(o.sort, now, o.threads) } else { [] }
+        write_rows(format, t, if ids.is_empty() { t.order.view_of() } else { ids.view_of() }, o.threads, mut out)?
+    }
+    if !o.no_report { write_count(mut out, count) }
+    std.sys.Stdio.write_out(out)?
+}
+
+priv fn ls_colors() -> str needs { std.sys.Env } {
+    match std.os.env_bytes("LS_COLORS") { .Some(v) => v.to_str() ?? "", .None => "" }
+}
+
+/// The width of the terminal, or 0 without one.
+priv fn terminal_width() -> u64 needs { std.os.Libc } {
+    for fd in [1i32, 2, 0] {
+        let cols = try { std.os.term_winsize(fd)?.cols.to_u64() } catch { std.os.Errno { .. } => 0 }
+        if cols > 0 { return cols }
+    }
+    0
+}
+
+/// What to walk below `root`, and what to collect for `o`.
+priv fn plan_walk(o: Opts, root: std.bytes.Bytes, colors: Option<LsColors>) -> WalkPlan needs { std.sys.Env, Sys, std.os.Libc } fails { Refusal } {
+    let shown = std.text.from_utf8_lossy(root)
+    let path = try { canonical(root)? } catch { std.os.Errno { code } => fail .Failed("$shown: ${errno_message(code)}") }
+    let name = path.clone()
+    name.push_byte(0)
+    let m = stat_at(std.os.AT_FDCWD, name, true, Fields {}) ?? Meta {}
+    if m.kind != KIND_DIR { fail .Failed("$shown: Not a directory") }
+
+    let plan = WalkPlan {
+        root: move path, threads: o.threads, follow: o.follow, same_fs: o.same_fs, root_dev: m.dev, max_depth: o.traversal_depth,
+        count_ignored: o.report_ignored, metric: o.metric, long: o.long, level: o.level,
+        fields: Fields {
+            mode: o.long || o.classify || colors is .Some(_), owner: o.long,
+            modified: o.sort.by == BY_MODIFIED || o.long && o.time == BY_MODIFIED,
+            accessed: o.sort.by == BY_ACCESSED || o.long && o.time == BY_ACCESSED,
+            created: o.sort.by == BY_CREATED || o.long && o.time == BY_CREATED,
+        },
+        colors: colors.clone(),
+    }
+    plan.base.git = !o.no_ignore
+    plan.base.hide = !o.hidden && o.include.is_empty()
+    plan.base.excluded.strict_class = true
+    if o.no_git { add_strict(mut plan.base.excluded, "!.git")? }
+    for glob in o.exclude { add_strict(mut plan.base.excluded, "!${without_bangs(glob)}")? }
+    if !o.no_ignore {
+        plan.base.env = GitEnv.read()
+        plan.base.cwd = try { canonical(b".")? } catch { std.os.Errno { .. } => std.bytes.Bytes.new() }
+    }
+    plan.base.add_above(plan.root)
+    plan.filter = plan_filter(o)?
+    plan.filtered = plan.filter.is_on()
+    let limit = std.os.nofile_soft_limit()
+    plan.open_max = std.num.clamp((limit.saturating_sub(32) / o.threads).saturating_sub(4), 1, 64)
+    plan
+}
+
+priv fn without_bangs(glob: str) -> str {
+    let from: u64 = 0
+    while from < glob.len() && glob.byte(from) == '!' { from += 1 }
+    glob[from..].clone()
+}
+
+priv fn add_strict(mut g: Globs, glob: str) fails { Refusal } {
+    try { g.add_line(glob)? } catch { BadGlob { why } => fail .Failed("error parsing glob '$glob': $why") }
+}
+
+priv fn plan_filter(o: Opts) -> Filter fails { Refusal } {
+    let f = Filter { kind: o.file_type }
+    if !o.hidden && !o.include.is_empty() {
+        let g = Globs { strict_class: true }
+        for glob in o.include { add_strict(mut g, without_bangs(glob))? }
+        f.include = .Some(move g)
+    }
+    let .Some(pattern) = o.pattern else { return f }
+    if o.glob || o.iglob {
+        let g = Globs { strict_class: true, fold_case: o.iglob }
+        let text = std.text.trim_start(pattern)
+        f.negated = text.starts_with("!")
+        add_strict(mut g, without_bangs(text))?
+        f.glob = .Some(move g)
+        return f
+    }
+    f.regex = try { .Some(regex.Matcher.compile(pattern, regex.CompileOptions { budget: .Runtime })?) } catch {
+        regex.Refused { from, why, .. } => fail .Failed(regex_message(pattern, from, why)),
+    }
+    f
+}
+
+/// The message of the Rust version for a pattern that does not compile, as far as the reasons match.
+priv fn regex_message(pattern: str, at: u64, why: str) -> str {
+    let reason = match why {
+        "a repetition has nothing before it to repeat" => "repetition operator missing expression",
+        "a group needs `)`" => "unclosed group",
+        _ => why,
+    }
+    let pad = ""
+    for _ in 0..at { pad.push(" ") }
+    "regex parse error:\n    $pattern\n    $pad^\nerror: $reason"
+}

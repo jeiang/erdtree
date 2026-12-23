@@ -1,0 +1,350 @@
+/// Ignore rules per directory: `.ignore`, `.gitignore`, `.git/info/exclude`, git's global gitignore,
+/// `--exclude` and hidden entries, with the precedence of the `ignore` crate. Git rules apply only
+/// inside a git (or jj) repository, and those above the nearest one do not.
+namespace erd
+
+/// The ignore files of one directory.
+pub struct RuleNode {
+    /// Where the names of its entries start in their paths.
+    pub at: u64
+    pub ignore: Globs = Globs.new()
+    pub git: Globs = Globs.new()
+    pub exclude: Globs = Globs.new()
+    /// Whether it holds `.git` or `.jj`.
+    pub repo: bool = false
+    /// Whether it or a directory above it does.
+    pub in_repo: bool = false
+    /// Whether it or a directory above it has a `.ignore` with rules.
+    pub any_ignore: bool = false
+    /// Whether it or a directory above it has git rules.
+    pub any_git: bool = false
+}
+
+/// The rules every directory of a walk shares.
+pub struct BaseRules {
+    /// `--exclude` and `--no-git`, relative to the root, each with a `!` in front.
+    pub excluded: Globs = Globs.new()
+    /// Whether entries whose name starts with a dot are skipped.
+    pub hide: bool = true
+    /// Whether `.gitignore` files and git's global gitignore apply.
+    pub git: bool = true
+    /// The directories above the root, outermost first.
+    pub above: Vec<RuleNode> = []
+    /// Where names start in the paths of the entries of the root.
+    pub root_at: u64 = 0
+    /// The working directory, which anchors the global gitignore.
+    pub cwd: std.bytes.Bytes = std.bytes.Bytes.new()
+    pub env: GitEnv = GitEnv {}
+}
+
+/// The rules of the directory a worker is in.
+pub struct Rules {
+    /// The directories from the root down that have ignore files, outermost first.
+    pub chain: Vec<RuleNode> = []
+    /// Git's global gitignore, read when a repository is first seen.
+    pub global: Option<Globs> = .None
+    pub memory: GlobMemory = GlobMemory.new()
+    /// Whether any rule but the one for hidden entries can apply.
+    pub active: bool = false
+}
+
+pub fn Rules.new() -> Rules { Rules {} }
+
+/// Which ignore-relevant names a directory holds.
+@derive(Copy, Eq)
+pub struct Found {
+    pub ignore: bool = false
+    pub gitignore: bool = false
+    pub git: bool = false
+    pub jj: bool = false
+}
+
+pub fn Found.any(f: Found) -> bool { f.ignore || f.gitignore || f.git || f.jj }
+
+/// Notes `name`, which starts with a dot.
+pub fn Found.note(mut f: Found, name: [u8]) {
+    if name.len() > 10 { return }
+    if name.eq(b".git") { f.git = true }
+    if name.eq(b".gitignore") { f.gitignore = true }
+    if name.eq(b".ignore") { f.ignore = true }
+    if name.eq(b".jj") { f.jj = true }
+}
+
+/// Adds the rules of the directory open as `fd`, whose entries' names start at `at` in their paths.
+/// Its ignore files are those in `found`.
+pub fn Rules.enter(mut r: Rules, base: BaseRules, fd: i32, at: u64, found: Found) needs { Sys, std.os.Libc } {
+    if found.any() {
+        let node = load_node(fd, at, found, base.git, top_of(r.chain, base))
+        r.chain.push(move node)
+    }
+    r.settle(base)
+}
+
+priv fn top_of(chain: Vec<RuleNode>, base: BaseRules) -> Option<view RuleNode> {
+    if !chain.is_empty() { return chain.get_view(chain.len() - 1) }
+    if base.above.is_empty() { .None } else { base.above.get_view(base.above.len() - 1) }
+}
+
+/// Works out whether any rule can apply in the current directory.
+pub fn Rules.settle(mut r: Rules, base: BaseRules) needs { Sys, std.os.Libc } {
+    let active = !base.excluded.is_empty()
+    let in_repo = false
+    if top_of(r.chain, base) is .Some(top) {
+        active = active || top.any_ignore || top.in_repo && top.any_git
+        in_repo = top.in_repo
+    }
+    if in_repo && r.global is .None {
+        r.global = .Some(if base.git { load_global(base.env) } else { Globs.new() })
+    }
+    if in_repo && r.global is .Some(g) && !g.is_empty() { active = true }
+    r.active = active
+}
+
+priv fn load_node(fd: i32, at: u64, found: Found, git: bool, above: Option<view RuleNode>) -> RuleNode needs { Sys, std.os.Libc } {
+    let node = RuleNode { at }
+    let dot_git: Option<Meta> = if found.git { stat_at(fd, b".git\x00", true, Fields {}) } else { .None }
+    node.repo = dot_git is .Some(_) || found.jj && stat_at(fd, b".jj\x00", true, Fields {}) is .Some(_)
+    if found.ignore { node.ignore = load_globs(fd, b".ignore\x00") }
+    if git && found.gitignore { node.git = load_globs(fd, b".gitignore\x00") }
+    if dot_git is .Some(m) {
+        node.exclude = if m.kind == KIND_FILE { load_worktree_exclude(fd) } else { load_globs(fd, b".git/info/exclude\x00") }
+    }
+    node.in_repo = node.repo
+    node.any_ignore = !node.ignore.is_empty()
+    node.any_git = !node.git.is_empty() || !node.exclude.is_empty()
+    if above is .Some(a) {
+        node.in_repo = node.in_repo || a.in_repo
+        node.any_ignore = node.any_ignore || a.any_ignore
+        node.any_git = node.any_git || a.any_git
+    }
+    node
+}
+
+/// The rules of the file `name`, which ends in a NUL, relative to the directory open as `fd`; none if
+/// it cannot be read.
+priv fn load_globs(fd: i32, name: [u8]) -> Globs needs { Sys } {
+    let g = Globs.new()
+    let file = try { open_at(fd, name, false, true)? } catch { std.os.Errno { .. } => return g }
+    g.add_file(read_all(file))
+    g
+}
+
+/// The `info/exclude` of the worktree at `fd`, whose `.git` is a file that names the git directory.
+priv fn load_worktree_exclude(fd: i32) -> Globs needs { Sys } {
+    let none = Globs.new()
+    let .Some(link) = first_line(fd, b".git\x00") else { return none }
+    if !link.view_of().starts_with(b"gitdir: ") { return none }
+    let git_dir = std.bytes.Bytes.from_vec(link.view_of()[8..].to_vec())
+    let common = join_path(git_dir, "commondir")
+    common.push_byte(0)
+    let .Some(line) = first_line(std.os.AT_FDCWD, common) else { return none }
+    let dir = if line.len() > 0 && line.byte(0) == '.' {
+        git_dir.push_byte('/')
+        git_dir.push_bytes(line)
+        move git_dir
+    } else { move line }
+    let path = join_path(dir, "info/exclude")
+    path.push_byte(0)
+    load_globs(std.os.AT_FDCWD, path)
+}
+
+/// The first line of the file `name`, which ends in a NUL, if it is UTF-8.
+priv fn first_line(fd: i32, name: [u8]) -> Option<std.bytes.Bytes> needs { Sys } {
+    let file = try { open_at(fd, name, false, true)? } catch { std.os.Errno { .. } => return .None }
+    let data = read_all(file)
+    if data.is_empty() { return .None }
+    let end = std.bytes.find_byte(data, 0, data.len(), '\n')
+    if end < data.len() && end > 0 && data[end - 1] == '\r' { end -= 1 }
+    let line = data.view_of()[0..end]
+    if !line.is_valid_utf8() { return .None }
+    .Some(std.bytes.Bytes.from_vec(line.to_vec()))
+}
+
+/// `name` in the directory `dir`.
+pub fn join_path(dir: [u8], name: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(dir.len() + name.len() + 2)
+    out.push_bytes(dir)
+    if dir.len() == 0 || dir[dir.len() - 1] != '/' { out.push_byte('/') }
+    out.push_str(name)
+    out
+}
+
+/// The rules of the directories above `root`, a canonical path. Only git rules at or below the
+/// nearest repository apply, so those above it are not read.
+pub fn BaseRules.add_above(mut b: BaseRules, root: [u8]) needs { Sys, std.os.Libc } {
+    b.root_at = if root.len() == 1 { 1 } else { root.len() + 1 }
+    let inner: Vec<RuleNode> = []
+    let end = root.len()
+    let in_repo = false
+    let path = std.bytes.Bytes.new()
+    while end > 1 {
+        end = match root[0..end].rfind_byte('/') { .Some(i) => i, .None => 0 }
+        let node = RuleNode { at: end + 1 }
+        path.clear()
+        path.push_bytes(root[0..end])
+        path.push_byte('/')
+        let dir_len = path.len()
+        path.push_str(".ignore\x00")
+        node.ignore = load_globs(std.os.AT_FDCWD, path)
+        if b.git && !in_repo {
+            path.truncate(dir_len)
+            path.push_str(".git\x00")
+            let dot_git = stat_at(std.os.AT_FDCWD, path, true, Fields {})
+            path.truncate(dir_len)
+            path.push_str(".jj\x00")
+            in_repo = dot_git is .Some(_) || stat_at(std.os.AT_FDCWD, path, true, Fields {}) is .Some(_)
+            node.repo = in_repo
+            path.truncate(dir_len)
+            path.push_str(".gitignore\x00")
+            node.git = load_globs(std.os.AT_FDCWD, path)
+            if dot_git is .Some(m) {
+                path.truncate(dir_len)
+                path.push_byte(0)
+                if m.kind == KIND_FILE {
+                    if (try open_at(std.os.AT_FDCWD, path, true, true)).ok() is .Some(fd) {
+                        node.exclude = load_worktree_exclude(fd)
+                        let _ = Sys.close(fd)
+                    }
+                } else {
+                    path.truncate(dir_len)
+                    path.push_str(".git/info/exclude\x00")
+                    node.exclude = load_globs(std.os.AT_FDCWD, path)
+                }
+            }
+        }
+        inner.push(move node)
+    }
+    inner.reverse()
+    for i in 0..inner.len() {
+        let ignore = !inner[i].ignore.is_empty()
+        let git = !inner[i].git.is_empty() || !inner[i].exclude.is_empty()
+        let repo = inner[i].repo
+        if i > 0 {
+            ignore = ignore || inner[i - 1].any_ignore
+            git = git || inner[i - 1].any_git
+            repo = repo || inner[i - 1].in_repo
+        }
+        inner[i].any_ignore = ignore
+        inner[i].any_git = git
+        inner[i].in_repo = repo
+    }
+    b.above = move inner
+}
+
+/// What the rules of the current directory decide about its entry `path`, whose last component is
+/// `name`: whether it is skipped. Not called for entries that no rule can match.
+pub fn Rules.skips(mut r: Rules, base: BaseRules, path: [u8], name: [u8], is_dir: bool) -> bool {
+    let hidden = base.hide && name[0] == '.'
+    if !base.excluded.is_empty() {
+        if base.excluded.decide(path[base.root_at..], name, is_dir, mut r.memory) == KEPT { return true }
+    }
+    let by_git = NO_RULE
+    let by_exclude = NO_RULE
+    let in_repo = match top_of(r.chain, base) { .Some(top) => top.in_repo, .None => false }
+    let left_repo = !in_repo
+
+    let own = r.chain.len()
+    for k in 0..own + base.above.len() {
+        let node: view RuleNode = if k < own { r.chain[own - 1 - k] } else { base.above[base.above.len() - 1 - (k - own)] }
+        if left_repo && !node.any_ignore { break }
+        if !node.ignore.is_empty() {
+            let got = node.ignore.decide(path[node.at..], name, is_dir, mut r.memory)
+            if got != NO_RULE { return got == IGNORED }
+        }
+        if !left_repo {
+            if by_git == NO_RULE && !node.git.is_empty() { by_git = node.git.decide(path[node.at..], name, is_dir, mut r.memory) }
+            if by_exclude == NO_RULE && !node.exclude.is_empty() { by_exclude = node.exclude.decide(path[node.at..], name, is_dir, mut r.memory) }
+            left_repo = node.repo
+        }
+    }
+    let got = if by_git != NO_RULE { by_git } else { by_exclude }
+    if got == NO_RULE && in_repo && r.global is .Some(g) && !g.is_empty() {
+        got = g.decide(below(path, base.cwd), name, is_dir, mut r.memory)
+    }
+    if got == NO_RULE { hidden } else { got == IGNORED }
+}
+
+/// `path` without the prefix `dir` and a slash after it, compared as bytes, as the `ignore` crate does.
+priv fn below(path: [u8], dir: [u8]) -> [u8] from { path } {
+    if dir.len() == 0 || !path.starts_with(dir) { return path }
+    let rest = path[dir.len()..]
+    if rest.len() > 0 && rest[0] == '/' { rest[1..] } else { rest }
+}
+
+/// Where git's global configuration may be, from the environment.
+pub struct GitEnv {
+    pub home: Option<std.bytes.Bytes> = .None
+    /// The configuration files that may name `core.excludesFile`, by precedence.
+    pub files: Vec<std.bytes.Bytes> = []
+    /// The global gitignore when no configuration names one.
+    pub fallback: Option<std.bytes.Bytes> = .None
+}
+
+pub fn GitEnv.read() -> GitEnv needs { std.sys.Env } {
+    let e = GitEnv { home: env_path("HOME") }
+    let config = env_path("XDG_CONFIG_HOME")
+    if config is .None && e.home is .Some(h) { config = .Some(join_path(h, ".config")) }
+    if env_path("GIT_CONFIG_GLOBAL") is .Some(p) { e.files.push(p.clone()) }
+    if e.home is .Some(h) { e.files.push(join_path(h, ".gitconfig")) }
+    if config is .Some(c) {
+        e.files.push(join_path(c, "git/config"))
+        e.fallback = .Some(join_path(c, "git/ignore"))
+    }
+    e.files.push(match env_path("GIT_CONFIG_SYSTEM") {
+        .Some(p) => p.clone(),
+        .None => std.bytes.Bytes.from_vec(b"/etc/gitconfig"),
+    })
+    e
+}
+
+/// The value of the environment variable `name`, if it is not empty.
+pub fn env_path(name: str) -> Option<std.bytes.Bytes> needs { std.sys.Env } {
+    let value = std.os.env_bytes(name)
+    if value is .Some(v) && !v.is_empty() { value } else { .None }
+}
+
+/// Git's global gitignore: the file `core.excludesFile` names, else the default one.
+priv fn load_global(e: GitEnv) -> Globs needs { Sys, std.os.Libc } {
+    for file in e.files {
+        let path = file.clone()
+        path.push_byte(0)
+        let fd = try { open_at(std.os.AT_FDCWD, path, false, true)? } catch { std.os.Errno { .. } => continue }
+        let .Some(name) = excludes_file(read_all(fd)) else { continue }
+        path.clear()
+        for i in 0..name.len() {
+            if name.byte(i) == '~' && e.home is .Some(h) { path.push_bytes(h) } else { path.push_byte(name.byte(i)) }
+        }
+        return load_file(path)
+    }
+    if e.fallback is .Some(path) { load_file(path) } else { Globs.new() }
+}
+
+/// The rules of the regular file at `path`.
+priv fn load_file(file: [u8]) -> Globs needs { Sys, std.os.Libc } {
+    let path = std.bytes.Bytes.from_vec(file.to_vec())
+    path.push_byte(0)
+    let .Some(m) = stat_at(std.os.AT_FDCWD, path, true, Fields {}) else { return Globs.new() }
+    if m.kind == KIND_FILE { load_globs(std.os.AT_FDCWD, path) } else { Globs.new() }
+}
+
+/// The value of the first `excludesfile = VALUE` line of the git configuration `data`, whatever its
+/// section, as the `ignore` crate looks for it.
+priv fn excludes_file(data: [u8]) -> Option<std.bytes.Bytes> {
+    let at: u64 = 0
+    while at < data.len() {
+        let nl = std.bytes.find_byte(data, at, data.len(), '\n')
+        let line = data[at..nl].trim_ascii()
+        at = nl + 1
+        if line.len() < 12 || !std.bytes.eq_ignore_ascii_case(line, 0, 12, "excludesfile") { continue }
+        let rest = line[12..].trim_ascii_start()
+        if rest.len() == 0 || rest[0] != '=' { continue }
+        rest = rest[1..].trim_ascii_start()
+        if rest.len() > 0 && rest[0] == '"' { rest = rest[1..].trim_ascii_start() }
+        if rest.len() > 1 && rest[rest.len() - 1] == '"' { rest = rest[0..rest.len() - 1].trim_ascii_end() }
+        let spaced = false
+        for b in rest { if std.bytes.is_space(b) { spaced = true } }
+        if rest.len() == 0 || spaced { continue }
+        return if rest.is_valid_utf8() { .Some(std.bytes.Bytes.from_vec(rest.to_vec())) } else { .None }
+    }
+    .None
+}

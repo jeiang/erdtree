@@ -1,0 +1,374 @@
+/// Colors: ANSI styles, and `LS_COLORS` with the semantics of the `lscolors` crate.
+namespace erd
+
+priv const BOLD: u8 = 1
+
+// Kinds of a `Color`.
+priv const COLOR_UNSET: u8 = 0
+/// One of the 8 basic colors, `a`.
+priv const COLOR_BASIC: u8 = 1
+/// Color `a` of the 256-color palette.
+priv const COLOR_FIXED: u8 = 2
+priv const COLOR_RGB: u8 = 3
+
+@derive(Copy, Eq)
+pub struct Color {
+    pub kind: u8 = COLOR_UNSET
+    pub a: u8 = 0
+    pub b: u8 = 0
+    pub c: u8 = 0
+}
+
+@derive(Copy, Eq)
+pub struct Style {
+    /// Bit `k` is the attribute with the code `k + 1`, from bold to strikethrough.
+    pub attrs: u16 = 0
+    pub fg: Color = Color {}
+    pub bg: Color = Color {}
+}
+
+/// The escape sequences around text in a style; both are empty for a plain one.
+pub struct Esc {
+    pub open: std.bytes.Bytes = std.bytes.Bytes.new()
+    pub close: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+/// Basic color `code`, from 0 for black to 7 for white.
+pub fn Style.basic(code: u8, bold: bool) -> Style {
+    Style { attrs: if bold { 1 } else { 0 }, fg: Color { kind: COLOR_BASIC, a: code } }
+}
+
+/// The sequences of basic color `code`, which are empty without `color`.
+pub fn color_esc(color: bool, code: u8, bold: bool) -> Esc { if color { Style.basic(code, bold).esc() } else { Esc {} } }
+
+pub fn Style.is_plain(s: Style) -> bool { s == Style {} }
+
+pub fn Style.bold(s: Style) -> Style { Style { attrs: s.attrs | 1, ..s } }
+
+pub fn Style.esc(s: Style) -> Esc {
+    let e = Esc {}
+    if s.is_plain() { return e }
+    e.open.push_str("\u{1b}[")
+    let start = e.open.len()
+    for k in 0..9 {
+        if (s.attrs >> k.to_u16()) & 1 == 1 {
+            if e.open.len() > start { e.open.push_byte(';') }
+            e.open.push_u64(k + 1)
+        }
+    }
+    push_color(mut e.open, start, s.bg, 40)
+    push_color(mut e.open, start, s.fg, 30)
+    e.open.push_byte('m')
+    e.close.push_str("\u{1b}[0m")
+    e
+}
+
+priv fn push_color(mut out: std.bytes.Bytes, start: u64, c: Color, base: u64) {
+    if c.kind == COLOR_UNSET { return }
+    if out.len() > start { out.push_byte(';') }
+    if c.kind == COLOR_BASIC {
+        out.push_u64(base + c.a.to_u64())
+        return
+    }
+    out.push_u64(base + 8)
+    out.push_str(if c.kind == COLOR_FIXED { ";5;" } else { ";2;" })
+    out.push_u64(c.a.to_u64())
+    if c.kind == COLOR_RGB {
+        out.push_byte(';')
+        out.push_u64(c.b.to_u64())
+        out.push_byte(';')
+        out.push_u64(c.c.to_u64())
+    }
+}
+
+/// The style of the codes `31;1` of `LS_COLORS`; none for `0`, nothing, or what is no style.
+priv fn parse_style(code: [u8]) -> Option<Style> {
+    if code.len() == 0 || code.eq(b"0") || code.eq(b"00") { return .None }
+    let parts: Vec<u8> = []
+    let at: u64 = 0
+    while at <= code.len() {
+        let end = std.bytes.find_byte(code, at, code.len(), ';')
+        let i = if at < end && code[at] == '+' { at + 1 } else { at }
+        if i == end { return .None }
+        let v: u64 = 0
+        while i < end {
+            if code[i] < '0' || code[i] > '9' { return .None }
+            v = v * 10 + (code[i] - '0').to_u64()
+            if v > 255 { return .None }
+            i += 1
+        }
+        parts.push(v.to_u8())
+        at = end + 1
+    }
+    let s = Style {}
+    let i: u64 = 0
+    while i < parts.len() {
+        let p = parts[i]
+        i += 1
+        match p {
+            0 => s.attrs = 0,
+            1 | 2 | 3 | 4 | 5 | 7 | 8 | 9 => s.attrs |= 1 << (p.to_u16() - 1),
+            // A rapid blink shows as a blink.
+            6 => s.attrs |= 1 << 4,
+            22 => s.attrs &= ~3,
+            23 => s.attrs &= ~(1 << 2),
+            24 => s.attrs &= ~(1 << 3),
+            25 => s.attrs &= ~(1 << 4),
+            27 => s.attrs &= ~(1 << 6),
+            28 => s.attrs &= ~(1 << 7),
+            29 => s.attrs &= ~(1 << 8),
+            38 | 48 | 58 => {
+                let c = Color {}
+                let mode: u8 = if i < parts.len() { parts[i] } else { 0 }
+                if mode == 5 && i + 1 < parts.len() {
+                    c = Color { kind: COLOR_FIXED, a: parts[i + 1] }
+                    i += 2
+                } else if mode == 2 && i + 3 < parts.len() {
+                    c = Color { kind: COLOR_RGB, a: parts[i + 1], b: parts[i + 2], c: parts[i + 3] }
+                    i += 4
+                } else {
+                    break
+                }
+                // The color of an underline, 58, is not shown.
+                if p == 38 { s.fg = c } else if p == 48 { s.bg = c }
+            },
+            39 => s.fg = Color {},
+            49 => s.bg = Color {},
+            _ => {
+                if p >= 30 && p <= 37 { s.fg = Color { kind: COLOR_BASIC, a: p - 30 } }
+                if p >= 40 && p <= 47 { s.bg = Color { kind: COLOR_BASIC, a: p - 40 } }
+                // Bright colors are the second 8 of the palette.
+                if p >= 90 && p <= 97 { s.fg = Color { kind: COLOR_FIXED, a: p - 82 } }
+                if p >= 100 && p <= 107 { s.bg = Color { kind: COLOR_FIXED, a: p - 92 } }
+            },
+        }
+    }
+    .Some(s)
+}
+
+// What `LS_COLORS` can style besides suffixes.
+priv const L_NORMAL: u64 = 0
+priv const L_FILE: u64 = 1
+priv const L_DIR: u64 = 2
+priv const L_LINK: u64 = 3
+priv const L_FIFO: u64 = 4
+priv const L_SOCKET: u64 = 5
+priv const L_BLOCK: u64 = 6
+priv const L_CHAR: u64 = 7
+priv const L_ORPHAN: u64 = 8
+priv const L_SETUID: u64 = 9
+priv const L_SETGID: u64 = 10
+priv const L_STICKY: u64 = 11
+priv const L_OTHER_WRITABLE: u64 = 12
+priv const L_STICKY_OTHER_WRITABLE: u64 = 13
+priv const L_EXEC: u64 = 14
+priv const L_MISSING: u64 = 15
+priv const L_MULTI: u64 = 16
+priv const L_KEYS: [str; 17] = ["no", "fi", "di", "ln", "pi", "so", "bd", "cd", "or", "su", "sg", "st", "ow", "tw", "ex", "mi", "mh"]
+
+priv const LS_DEFAULT: str = "ex=01;32:sg=30;43:su=37;41:di=01;34:st=37;44:ow=34;42:tw=30;42:ln=01;36:bd=01;33:cd=01;33:pi=33:so=01;35:"
+
+/// A suffix that is styled, such as `.rs`.
+@derive(Copy)
+priv struct Suffix {
+    /// Its text in `text`.
+    pub at: u32
+    pub len: u32
+    pub style: u16
+    /// The suffix defined before it with the same lowercase text.
+    pub before: u32
+    /// Whether those have different styles, so that the case matters.
+    pub mixed: bool
+}
+
+pub struct LsColors {
+    /// The distinct styles; the first is the plain one.
+    pub styles: Vec<Style> = [Style {}]
+    /// The style of each of `L_KEYS`; 0 when unset.
+    set: [u16; 17] = [0; 17]
+    /// Whether files without a style take that of `no`.
+    file_falls_back: bool = true
+    text: std.bytes.Bytes = std.bytes.Bytes.new()
+    suffixes: Vec<Suffix> = []
+    /// Open hash table of the last suffix with each lowercase text.
+    table: Vec<u32> = []
+    longest: u64 = 0
+}
+
+/// The styles of `LS_COLORS`, whose value is `value`, on top of the defaults.
+pub fn LsColors.new(value: str) -> LsColors {
+    let c = LsColors {}
+    let seen: Map<str, u16> = Map.new()
+    c.add(LS_DEFAULT, mut seen)
+    c.add(value, mut seen)
+    c.index()
+    c
+}
+
+priv fn LsColors.add(mut c: LsColors, value: str, mut seen: Map<str, u16>) {
+    let v: [u8] = value
+    let at: u64 = 0
+    while at < v.len() {
+        let end = std.bytes.find_byte(v, at, v.len(), ':')
+        let entry = v[at..end]
+        at = end + 1
+        let eq = std.bytes.find_byte(entry, 0, entry.len(), '=')
+        if eq == entry.len() { continue }
+        let key = entry[0..eq]
+        let code = entry[eq + 1..std.bytes.find_byte(entry, eq + 1, entry.len(), '=')]
+        // Codes repeat a lot, and are ASCII when they are styles.
+        let text = std.bytes.to_str(code) ?? ""
+        let style: u16 = match seen.lookup(text) {
+            .Some(known) => known,
+            .None => {
+                let index: u16 = match parse_style(code) { .Some(s) => c.intern(s), .None => 0 }
+                seen.insert(text.clone(), index)
+                index
+            },
+        }
+        if key.len() > 0 && key[0] == '*' {
+            c.suffixes.push(Suffix { at: c.text.len().to_u32(), len: (key.len() - 1).to_u32(), style, before: NONE, mixed: false })
+            c.text.push_bytes(key[1..])
+            c.longest = std.num.max(c.longest, key.len() - 1)
+        } else if key.len() == 2 {
+            for k in 0..17 {
+                if key.eq(L_KEYS[k]) {
+                    c.set[k] = style
+                    if style == 0 && k == L_FILE { c.file_falls_back = false }
+                }
+            }
+        }
+    }
+}
+
+priv fn LsColors.intern(mut c: LsColors, s: Style) -> u16 {
+    for i in 1..c.styles.len() { if c.styles[i] == s { return i.to_u16() } }
+    c.styles.push(s)
+    (c.styles.len() - 1).to_u16()
+}
+
+@inline
+@overflow(wrap)
+priv fn hash_step(h: u32, b: u8) -> u32 { (h ^ std.text.ascii_lower(b).to_u32()) * 0x0100_0193 }
+
+/// Puts the suffixes into the table: a name is then looked up by hashing it from its end.
+priv fn LsColors.index(mut c: LsColors) {
+    if c.suffixes.is_empty() { return }
+    let size: u64 = 16
+    while size < c.suffixes.len() * 2 { size *= 2 }
+    c.table = Vec.filled(size, NONE)
+    for i in 0..c.suffixes.len() {
+        let s = c.suffixes[i]
+        let text = c.text.view_range(s.at.to_u64(), (s.at + s.len).to_u64())
+        let h: u32 = 0x811c_9dc5
+        for k in 0..text.len() { h = hash_step(h, text[text.len() - 1 - k]) }
+        let slot = h.to_u64() & (size - 1)
+        loop {
+            let held = c.table[slot]
+            if held == NONE { break }
+            let other = c.suffixes[held.to_u64()]
+            if same_ci(c.text.view_range(other.at.to_u64(), (other.at + other.len).to_u64()), text) {
+                c.suffixes[i].before = held
+                c.suffixes[i].mixed = c.is_mixed(i)
+                break
+            }
+            slot = (slot + 1) & (size - 1)
+        }
+        c.table[slot] = i.to_u32()
+    }
+}
+
+/// Whether the last definition of some spelling of suffix `i` has another style than `i`, the last one
+/// of all.
+priv fn LsColors.is_mixed(c: LsColors, i: u64) -> bool {
+    let k = c.suffixes[i].before
+    while k != NONE {
+        let s = c.suffixes[k.to_u64()]
+        if s.style != c.suffixes[i].style && c.last_spelled(i.to_u32(), c.text.view_range(s.at.to_u64(), (s.at + s.len).to_u64())) == k { return true }
+        k = s.before
+    }
+    false
+}
+
+/// The last definition, from `i` back, of the suffix spelled `text`.
+priv fn LsColors.last_spelled(c: LsColors, i: u32, text: [u8]) -> u32 {
+    let k = i
+    while k != NONE {
+        let s = c.suffixes[k.to_u64()]
+        if c.text.view_range(s.at.to_u64(), (s.at + s.len).to_u64()).eq(text) { return k }
+        k = s.before
+    }
+    NONE
+}
+
+@inline
+priv fn same_ci(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if std.text.ascii_lower(a[i]) != std.text.ascii_lower(b[i]) { return false } }
+    true
+}
+
+/// The style of the suffix of `name` that was defined last, or 0.
+priv fn LsColors.by_suffix(c: LsColors, name: [u8]) -> u16 {
+    let best = NONE
+    let h: u32 = 0x811c_9dc5
+    let mask = c.table.len() - 1
+    for len in 1..=std.num.min(c.longest, name.len()) {
+        h = hash_step(h, name[name.len() - len])
+        let slot = h.to_u64() & mask
+        loop {
+            let held = c.table[slot]
+            if held == NONE { break }
+            let s = c.suffixes[held.to_u64()]
+            let tail = name[name.len() - len..]
+            if s.len.to_u64() == len && same_ci(c.text.view_range(s.at.to_u64(), (s.at + s.len).to_u64()), tail) {
+                let hit = if s.mixed { c.last_spelled(held, tail) } else { held }
+                if hit != NONE && (best == NONE || hit > best) { best = hit }
+                break
+            }
+            slot = (slot + 1) & mask
+        }
+    }
+    if best == NONE { 0 } else { c.suffixes[best.to_u64()].style }
+}
+
+/// Whether symlinks without a target have a style of their own.
+pub fn LsColors.marks_orphans(c: LsColors) -> bool { c.set[L_ORPHAN] != 0 }
+
+/// The style, as an index into `styles`, of the entry `name` with the metadata `m`. `orphan` tells
+/// that it is a symlink without a target.
+pub fn LsColors.style_of(c: LsColors, name: [u8], m: Meta, orphan: bool) -> u16 {
+    let set = c.set
+    match m.kind {
+        KIND_FILE => {
+            let special = if set[L_SETUID] != 0 && m.mode & 0x800 != 0 { L_SETUID }
+                else if set[L_SETGID] != 0 && m.mode & 0x400 != 0 { L_SETGID }
+                else if set[L_EXEC] != 0 && m.mode & 0x49 != 0 { L_EXEC }
+                else if set[L_MULTI] != 0 && m.nlink > 1 { L_MULTI }
+                else { L_FILE }
+            if special != L_FILE { return set[special] }
+            // A name that is not UTF-8 gets no style at all.
+            if !name.is_ascii() && !name.is_valid_utf8() { return 0 }
+            if !c.table.is_empty() {
+                let got = c.by_suffix(name)
+                if got != 0 { return got }
+            }
+            if set[L_FILE] != 0 { set[L_FILE] } else if c.file_falls_back { set[L_NORMAL] } else { 0 }
+        },
+        KIND_DIR => {
+            let special = if set[L_STICKY_OTHER_WRITABLE] != 0 && m.mode & 0x202 == 0x202 { L_STICKY_OTHER_WRITABLE }
+                else if set[L_OTHER_WRITABLE] != 0 && m.mode & 2 != 0 { L_OTHER_WRITABLE }
+                else if set[L_STICKY] != 0 && m.mode & 0x200 != 0 { L_STICKY }
+                else { L_DIR }
+            c.or_normal(set[special])
+        },
+        KIND_SYMLINK => if orphan && set[L_ORPHAN] != 0 { set[L_ORPHAN] } else { c.or_normal(set[L_LINK]) },
+        KIND_FIFO => c.or_normal(set[L_FIFO]),
+        KIND_SOCKET => c.or_normal(set[L_SOCKET]),
+        KIND_BLOCK => c.or_normal(set[L_BLOCK]),
+        KIND_CHAR => c.or_normal(set[L_CHAR]),
+        _ => if set[L_MISSING] != 0 { set[L_MISSING] } else { c.or_normal(set[L_ORPHAN]) },
+    }
+}
+
+priv fn LsColors.or_normal(c: LsColors, style: u16) -> u16 { if style != 0 { style } else { c.set[L_NORMAL] } }

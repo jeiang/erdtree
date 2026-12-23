@@ -1,0 +1,283 @@
+/// The order of `--sort` and `--dir-order`. Most entries are told apart by a packed key: the class of
+/// `--dir-order` and the size or time, then the first bytes of the name. Only entries with equal keys
+/// are compared in full.
+namespace erd
+
+@derive(Copy)
+pub struct Sorting {
+    pub sort: Sort
+    /// Stands in for missing timestamps.
+    pub now: Stamp
+    /// Ties keep the order of the list instead of going by name.
+    pub by_position: bool = false
+}
+
+@derive(Copy)
+priv struct Item {
+    pub hi: u64
+    pub lo: u64
+    pub node: u32
+    /// Position in the list that is sorted.
+    pub at: u32
+}
+
+/// Largest value of the 63 bits below the class.
+priv const MAX63: u64 = 0x7fff_ffff_ffff_ffff
+/// Lists with up to this many entries are sorted by insertion.
+priv const SHORT: u64 = 12
+
+/// The first 8 bytes of `name`, as a number that orders like them.
+@inline
+priv fn prefix(name: [u8]) -> u64 {
+    if name.len() >= 8 { return std.bytes.load_u64_be(name, 0) }
+    let v: u64 = 0
+    for i in 0..name.len() { v |= name[i].to_u64() << (56 - 8 * i) }
+    v
+}
+
+/// The first 8 bytes of the lowercase `name`.
+priv fn prefix_ci(name: [u8]) -> u64 {
+    let head = name[0..std.num.min(name.len(), 8)]
+    if !head.is_ascii() {
+        let low = std.bytes.Bytes.new()
+        for c in std.text.from_utf8_lossy(name).chars() {
+            push_lower(mut low, c)
+            if low.len() >= 8 { break }
+        }
+        return prefix(low.view_of()[0..std.num.min(low.len(), 8)])
+    }
+    let v: u64 = 0
+    for i in 0..head.len() { v |= std.text.ascii_lower(head[i]).to_u64() << (56 - 8 * i) }
+    v
+}
+
+/// Appends the lowercase of `c`, which is several characters for one of them only.
+priv fn push_lower(mut out: std.bytes.Bytes, c: std.text.Char) {
+    if c == 0x130 {
+        out.push_str("i\u{307}")
+    } else {
+        let _ = out.push_scalar(std.text.lower_char(c) + 0)
+    }
+}
+
+priv fn lowered(name: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(name.len())
+    if name.is_ascii() {
+        for b in name { out.push_byte(std.text.ascii_lower(b)) }
+    } else {
+        for c in std.text.from_utf8_lossy(name).chars() { push_lower(mut out, c) }
+    }
+    out
+}
+
+/// Nanoseconds around the epoch as a 63-bit number, and whether it is exact: times outside the years
+/// 1824 to 2116 are clamped.
+priv fn time_key(t: Stamp) -> (u64, bool) {
+    if t.sec >= 4_611_686_018 { return (MAX63, false) }
+    if t.sec <= -4_611_686_018 { return (0, false) }
+    ((t.sec * 1_000_000_000 + t.ns.to_i64() + 0x4000_0000_0000_0000).to_u64(), true)
+}
+
+priv fn cmp_stamp(a: Stamp, b: Stamp) -> Ordering {
+    if a.sec != b.sec { a.sec.cmp(b.sec) } else { a.ns.cmp(b.ns) }
+}
+
+priv fn Sorting.stamp(s: Sorting, c: Cols, i: u64) -> Stamp {
+    let t = match s.sort.by {
+        BY_ACCESSED => c.accessed[i],
+        BY_CREATED => c.created[i],
+        _ => c.modified[i],
+    }
+    if t.ns == NO_STAMP { s.now } else { t }
+}
+
+@inline
+priv fn Sorting.class(s: Sorting, c: Cols, i: u64) -> u64 {
+    if s.sort.dirs == DIRS_ANYWHERE { return 0 }
+    let is_dir = c.flags[i] & KIND_MASK == KIND_DIR
+    if is_dir == (s.sort.dirs == DIRS_AFTER) { 1 } else { 0 }
+}
+
+@inline
+priv fn Sorting.item(s: Sorting, c: Cols, node: u32, at: u32) -> Item {
+    let i = node.to_u64()
+    let class = s.class(c, i) << 63
+    if s.sort.by <= BY_NAME_CI {
+        let lo = if s.sort.by == BY_NAME { prefix(c.name(i)) } else { prefix_ci(c.name(i)) }
+        return Item { hi: class, lo: if s.sort.descending { ~lo } else { lo }, node, at }
+    }
+    let value: u64 = 0
+    let exact = true
+    if s.sort.by == BY_SIZE {
+        let size = c.size[i]
+        if size != NO_SIZE { value = std.num.min(size, MAX63) }
+        exact = value < MAX63
+    } else {
+        let (v, e) = time_key(s.stamp(c, i))
+        value = v
+        exact = e
+    }
+    // A clamped value ties with others, so the full comparison has to come before the name.
+    let lo = if exact && !s.by_position { prefix(c.name(i)) } else { 0 }
+    Item { hi: class | (if s.sort.descending { MAX63 - value } else { value }), lo, node, at }
+}
+
+@inline
+priv fn Sorting.less(s: Sorting, c: Cols, a: Item, b: Item) -> bool {
+    if a.hi != b.hi { return a.hi < b.hi }
+    if a.lo != b.lo { return a.lo < b.lo }
+    s.compare(c, a, b) is .Less
+}
+
+/// Orders two entries with equal keys.
+priv fn Sorting.compare(s: Sorting, c: Cols, a: Item, b: Item) -> Ordering {
+    let (i, j) = (a.node.to_u64(), b.node.to_u64())
+    let by = match s.sort.by {
+        BY_NAME => Ordering.Equal,
+        BY_NAME_CI => {
+            let (x, y) = (lowered(c.name(i)), lowered(c.name(j)))
+            std.bytes.cmp(x, y)
+        },
+        BY_SIZE => {
+            let (x, y) = (c.size[i], c.size[j])
+            (if x == NO_SIZE { 0 } else { x }).cmp(if y == NO_SIZE { 0 } else { y })
+        },
+        _ => cmp_stamp(s.stamp(c, i), s.stamp(c, j)),
+    }
+    let named = s.sort.by <= BY_NAME_CI
+    if named && by is .Equal { by = std.bytes.cmp(c.name(i), c.name(j)) }
+    if s.sort.descending { by = by.reverse() }
+    if !(by is .Equal) { return by }
+    if s.by_position { a.at.cmp(b.at) } else { std.bytes.cmp(c.name(i), c.name(j)) }
+}
+
+priv fn Sorting.sort_items(s: Sorting, c: Cols, mut items: [Item]) {
+    if items.len() <= SHORT {
+        for i in 1..items.len() {
+            let x = items[i]
+            let k = i
+            while k > 0 && s.less(c, x, items[k - 1]) {
+                items[k] = items[k - 1]
+                k -= 1
+            }
+            items[k] = x
+        }
+        return
+    }
+    items.sort_unstable_by({ a, b =>
+        if a.hi != b.hi { a.hi.cmp(b.hi) } else if a.lo != b.lo { a.lo.cmp(b.lo) } else { s.compare(c, a, b) }
+    })
+}
+
+/// Sorts the children of every directory shown down to `level`.
+pub fn Sorting.sort_children(s: Sorting, c: Cols, mut children: Children, level: u32, threads: u64) needs { std.tasks.Tasks } {
+    let n = children.list.len()
+    if threads < 2 || n < PAR_SORT_MIN {
+        let items: Vec<Item> = []
+        let out: Vec<u32> = Vec.with_capacity(n)
+        s.sort_lists(c, children, 0, children.end.len(), level, mut items, mut out)
+        children.list = move out
+        return
+    }
+    // A share of the parents each, with about as many children. A list longer than a share is sorted
+    // by all of them together.
+    let long: Vec<u32> = []
+    let limit = std.num.max(n / threads, PAR_SORT_MIN)
+    for p in 0..children.end.len() {
+        let (from, to) = children.range(p.to_u32())
+        if to - from > limit { long.push(p.to_u32()) }
+    }
+    if long.is_empty() {
+        let shares = std.tasks.run_workers<Vec<u32>>(threads) { k =>
+            let first = children.end.view_of().partition_point({ e => e.to_u64() <= n * k / threads })
+            let past = children.end.view_of().partition_point({ e => e.to_u64() <= n * (k + 1) / threads })
+            if k + 1 == threads { past = children.end.len() }
+            if k == 0 { first = 0 }
+            let items: Vec<Item> = []
+            let out: Vec<u32> = Vec.with_capacity(n / threads + 64)
+            s.sort_lists(c, children, first, past, level, mut items, mut out)
+            out
+        }
+        let out: Vec<u32> = Vec.with_capacity(n)
+        for share in shares { out.append_copy(share) }
+        children.list = move out
+        return
+    }
+    let items: Vec<Item> = []
+    let out: Vec<u32> = Vec.with_capacity(n)
+    let next: u64 = 0
+    for p in long {
+        s.sort_lists(c, children, next, p.to_u64(), level, mut items, mut out)
+        let (from, to) = children.range(p)
+        if c.depth[p.to_u64()] < level {
+            out.append_copy(s.sort_long(c, children.list.view_of()[from..to], threads))
+        } else {
+            for i in children.list.view_of()[from..to] { out.push(i) }
+        }
+        next = p.to_u64() + 1
+    }
+    s.sort_lists(c, children, next, children.end.len(), level, mut items, mut out)
+    children.list = move out
+}
+
+/// Appends the sorted children of the entries `from..to` to `out`; those of entries at `level` or
+/// deeper, which are not shown, keep their order.
+priv fn Sorting.sort_lists(s: Sorting, c: Cols, children: Children, from: u64, to: u64, level: u32, mut items: Vec<Item>, mut out: Vec<u32>) {
+    let at: u64 = if from == 0 { 0 } else { children.end[from - 1].to_u64() }
+    for p in from..to {
+        let end = children.end[p].to_u64()
+        if end == at { continue }
+        if end - at == 1 || c.depth[p] >= level {
+            for i in children.list.view_of()[at..end] { out.push(i) }
+        } else {
+            items.clear()
+            for i in children.list.view_of()[at..end] { items.push(s.item(c, i, 0)) }
+            s.sort_items(c, mut items.slice_mut(0, end - at))
+            for x in items { out.push(x.node) }
+        }
+        at = end
+    }
+}
+
+/// Sorts a long list with `threads` threads: each sorts the items of one range of keys.
+pub fn Sorting.sort_long(s: Sorting, c: Cols, list: [u32], threads: u64) -> Vec<u32> needs { std.tasks.Tasks } {
+    let n = list.len()
+    if threads < 2 || n < PAR_SORT_MIN {
+        let items: Vec<Item> = Vec.with_capacity(n)
+        for i in 0..n { items.push(s.item(c, list[i], i.to_u32())) }
+        s.sort_items(c, mut items.slice_mut(0, n))
+        return items.map({ x => x.node })
+    }
+    let parts = std.tasks.run_workers<Vec<Item>>(threads) { k =>
+        let (from, to) = (n * k / threads, n * (k + 1) / threads)
+        let items: Vec<Item> = Vec.with_capacity(to - from)
+        for i in from..to { items.push(s.item(c, list[i], i.to_u32())) }
+        items
+    }
+    // Evenly spaced items tell where the ranges have to end to be about as long.
+    let sample: Vec<Item> = []
+    for part in parts {
+        let step = std.num.max(part.len() / 64, 1)
+        let i = step / 2
+        while i < part.len() {
+            sample.push(part[i])
+            i += step
+        }
+    }
+    s.sort_items(c, mut sample.slice_mut(0, sample.len()))
+    let shares = std.tasks.run_workers<Vec<Item>>(threads) { k =>
+        let mine: Vec<Item> = Vec.with_capacity(n / threads + n / 16)
+        for part in parts {
+            for x in part {
+                if k > 0 && s.less(c, x, sample[sample.len() * k / threads]) { continue }
+                if k + 1 < threads && !s.less(c, x, sample[sample.len() * (k + 1) / threads]) { continue }
+                mine.push(x)
+            }
+        }
+        s.sort_items(c, mut mine.slice_mut(0, mine.len()))
+        mine
+    }
+    let out: Vec<u32> = Vec.with_capacity(n)
+    for share in shares { for x in share { out.push(x.node) } }
+    out
+}
