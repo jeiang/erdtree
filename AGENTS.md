@@ -86,7 +86,7 @@ nix build                       # crane release build (result/bin/erd); `nix run
 
 ## Runtime/Tooling Preferences
 
-- Cargo; no workspace, no Cargo features, no profile overrides. CI installs the `rust-toolchain.toml` version with `rustup toolchain install`; the `msrv` job overrides it with `RUSTUP_TOOLCHAIN: 1.88.0`. When raising `rust-version` in `Cargo.toml`, update that job.
+- Cargo; no workspace, no Cargo features. `[profile.release]`, which `[profile.dist]` inherits, sets fat LTO, one codegen unit, `strip` and `panic = "abort"`: in a release build a panic runs the panic hook (`src/progress.rs` restores the terminal there) and drops nothing. CI installs the `rust-toolchain.toml` version with `rustup toolchain install`; the `msrv` job overrides it with `RUSTUP_TOOLCHAIN: 1.88.0`. When raising `rust-version` in `Cargo.toml`, update that job.
 - macOS start-up: the binary must link only `libSystem` (check `otool -L target/release/erd`); dyld loading frameworks cost about 1.5 ms per run. `src/build.rs` passes `-Wl,-dead_strip_dylibs` on macOS. Do not enable a dependency feature that links a framework.
 - Windows builds on stable Rust and runs in CI (clippy and tests). `tests/data` is marked `-text` in `.gitattributes` so fixture sizes stay byte-exact on Windows.
 - Dependabot (`.github/dependabot.yml`) opens weekly PRs for `cargo` and `github-actions`. Run `cargo deny check` locally with `nix shell nixpkgs#cargo-deny -c cargo deny check`; new dependency licenses must be added to `deny.toml` deliberately.

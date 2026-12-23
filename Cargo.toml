@@ -48,7 +48,12 @@ indoc = "2.0.8"
 strip-ansi-escapes = "0.2.1"
 tempfile = "3.27.0"
 
+[profile.release]
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
+
 # The profile that 'dist' will build with
 [profile.dist]
 inherits = "release"
-lto = "thin"

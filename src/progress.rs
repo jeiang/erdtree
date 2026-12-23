@@ -1,6 +1,7 @@
 use crate::context::Context;
 use std::{
     io::{self, Write},
+    panic,
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -166,6 +167,7 @@ impl Indicator {
 
         if self.terminal == Terminal::Untouched {
             interrupt::install().map_err(Error::Interrupt)?;
+            restore_on_panic();
             stdout.write_all(SAVE_AND_HIDE)?;
             stdout.flush()?;
             self.terminal = Terminal::Drawn;
@@ -195,6 +197,20 @@ impl Indicator {
 fn restore(stdout: &mut impl Write) -> io::Result<()> {
     stdout.write_all(CLEAR_AND_SHOW)?;
     stdout.flush()
+}
+
+/// Makes a panic restore the terminal before it is reported: a release build aborts then, without
+/// dropping the [`Indicator`].
+fn restore_on_panic() {
+    let report = panic::take_hook();
+
+    panic::set_hook(Box::new(move |info| {
+        // Several threads may panic: a second restore would move the cursor over the first report.
+        if DRAWN.swap(false, Ordering::AcqRel) {
+            let _ = restore(&mut io::stdout().lock());
+        }
+        report(info);
+    }));
 }
 
 /// The handler of `SIGINT` (Ctrl-C): restores the terminal if the indicator is drawn, then exits
