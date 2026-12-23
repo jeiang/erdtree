@@ -41,6 +41,7 @@ Pitfalls:
 | `example/` | `.erdtree.toml` (with `du`/`ls`/`rs` profiles) |
 | `assets/` | README screenshots only |
 | `bench/` | Performance ratchet harness: `corpus.py` builds the frozen corpora (in `~/.cache/erd-bench`, outside any git checkout), `cases.json` lists the cases, `run.py` checks output byte-identical to a reference binary and times both interleaved |
+| `blood/` | Port of `erd` to the Blood language, to compare with; `blood/README.md` has its build, tests, results and known differences |
 
 ## Development Commands
 
