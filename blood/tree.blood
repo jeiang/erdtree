@@ -1,5 +1,5 @@
 /// The walked hierarchy: joins the columns of the workers, sums sizes, and works out which entries
-/// are shown in which order. Entries are numbers into the columns.
+/// are shown in which order. Entries are numbers into the columns, and the root is the first.
 namespace erd
 
 /// In `flags`: the last shown child of its parent.
@@ -11,7 +11,6 @@ priv const PAR_SORT_MIN: u64 = 8192
 pub struct Tree {
     pub cols: Cols
     pub parent: Vec<u32>
-    pub root: u32
     /// Shown entries in pre-order with sorted children, down to the display level.
     pub order: Vec<u32>
     pub count: FileCount
@@ -81,21 +80,21 @@ pub fn FileCount.is_empty(c: FileCount) -> bool { c.dirs + c.files + c.links + c
 /// timestamps, and `limits` are the least sizes of the units above bytes, when sizes are shown in
 /// them.
 pub fn Tree.build(move sinks: Vec<Cols>, o: Opts, now: Stamp, limits: Option<[u64; 4]>) -> Tree needs { std.tasks.Tasks } {
-    let (cols, parent, runs, root) = join(move sinks)
+    let (cols, parent, runs) = join(move sinks)
     let children = Children.from_runs(cols.len(), runs)
     let skip = duplicates(cols, parent)
     sum_sizes(mut cols, parent, runs, skip)
     let order = Sorting { sort: o.sort, now }
     order.sort_children(cols, mut children, o.level, o.threads)
 
-    let t = Tree { cols: move cols, parent: move parent, root, order: [], count: FileCount {}, stump: false, widths: Widths {} }
+    let t = Tree { cols: move cols, parent: move parent, order: [], count: FileCount {}, stump: false, widths: Widths {} }
     let widths = if o.min_size == 0 { t.measure([], limits, o.long) } else { Widths {} }
 
     let filtered = o.prune || o.pattern is .Some(_) || o.dirs_only || o.min_size > 0
     let alive: Vec<bool> = if filtered { Vec.filled(t.cols.len(), true) } else { [] }
     let hidden = FileCount {}
     if o.prune || o.pattern is .Some(_) { t.prune(mut alive) }
-    if o.dirs_only { for i in 0..alive.len() { if t.cols.flags[i] & KIND_MASK != KIND_DIR && i != t.root.to_u64() { alive[i] = false } } }
+    if o.dirs_only { for i in 0..alive.len() { if t.cols.flags[i] & KIND_MASK != KIND_DIR && i != 0 { alive[i] = false } } }
     if o.min_size > 0 {
         hidden = t.hide_small(o.min_size, mut alive)
         widths = t.measure(alive, limits, o.long)
@@ -104,72 +103,89 @@ pub fn Tree.build(move sinks: Vec<Cols>, o: Opts, now: Stamp, limits: Option<[u6
     t.order = t.preorder(children, alive, o.level)
 
     let count = FileCount {}
-    for i in 0..t.cols.len() { if i != t.root.to_u64() && (alive.is_empty() || alive[i]) { count.add(t.cols.flags[i]) } }
+    for i in 0..t.cols.len() { if i != 0 && (alive.is_empty() || alive[i]) { count.add(t.cols.flags[i]) } }
     t.stump = count.is_empty()
     t.count = count.plus(hidden)
     if o.report_ignored { t.count.ignored = t.cols.ignored }
     t
 }
 
-/// Joins the columns of the workers: the longest ones stay in place and the others are added to
-/// them. Returns the parent of each entry, the runs of equal parents and the root too.
-priv fn join(move sinks: Vec<Cols>) -> (Cols, Vec<u32>, Vec<Run>, u32) {
-    let base: u64 = 0
-    for k in 1..sinks.len() { if sinks[k].len() > sinks[base].len() { base = k } }
-    let offset: Vec<u32> = Vec.filled(sinks.len(), 0)
-    let total = sinks[base].len()
-    for k in 0..sinks.len() {
-        if k != base {
-            offset[k] = total.to_u32()
-            total += sinks[k].len()
-        }
+/// Joins the columns of the workers, one after the other, so that the root stays the first entry.
+/// Returns the parent of each entry and the runs of equal parents too.
+priv fn join(move sinks: Vec<Cols>) -> (Cols, Vec<u32>, Vec<Run>) {
+    // Where the entries, names and link targets of each worker start.
+    let offset: Vec<u32> = []
+    let names: Vec<u32> = []
+    let targets: Vec<u32> = []
+    let (total, name_bytes, target_bytes) = (0u64, 0u64, 0u64)
+    for s in sinks {
+        offset.push(total.to_u32())
+        names.push(name_bytes.to_u32())
+        targets.push(target_bytes.to_u32())
+        total += s.len()
+        name_bytes += s.names.len()
+        target_bytes += s.targets.len()
+    }
+
+    let c = Cols {}
+    c.names = std.mem.replace(mut sinks[0].names, move std.bytes.Bytes.new())
+    c.names.reserve(name_bytes - c.names.len())
+    for k in 1..sinks.len() {
+        let part = std.mem.replace(mut sinks[k].names, move std.bytes.Bytes.new())
+        c.names.push_bytes(part)
+    }
+    c.name_end = gather(mut sinks, total, |mut s: Cols| -> Vec<u32> { std.mem.replace(mut s.name_end, move []) })
+    for k in 1..sinks.len() {
+        let end = if k + 1 < sinks.len() { offset[k + 1].to_u64() } else { total }
+        for i in offset[k].to_u64()..end { c.name_end[i] += names[k] }
     }
 
     let parent: Vec<u32> = Vec.with_capacity(total)
+    c.depth.reserve(total)
     let runs: Vec<Run> = []
-    let c = std.mem.replace(mut sinks[base], move Cols.new())
-    add_runs(c, offset, mut parent, mut runs)
     for k in 0..sinks.len() {
-        if k == base { continue }
-        let s = std.mem.replace(mut sinks[k], move Cols.new())
-        add_runs(s, offset, mut parent, mut runs)
-        let names = c.names.len().to_u32()
-        let targets = c.targets.len().to_u32()
-        let nodes = offset[k]
-        c.names.push_bytes(s.names)
-        c.targets.push_bytes(s.targets)
-        c.name_end.reserve(s.len())
-        for end in s.name_end { c.name_end.push(names + end) }
-        for x in s.linked { c.linked.push(Linked { node: nodes + x.node, ..x }) }
-        for x in s.links { c.links.push(LinkAt { node: nodes + x.node, start: targets + x.start, end: targets + x.end }) }
-        c.depth.append_copy(s.depth)
-        c.flags.append_copy(s.flags)
-        c.size.append_copy(s.size)
-        c.mode.append_copy(s.mode)
-        c.ino.append_copy(s.ino)
-        c.nlink.append_copy(s.nlink)
-        c.uid.append_copy(s.uid)
-        c.gid.append_copy(s.gid)
-        c.modified.append_copy(s.modified)
-        c.accessed.append_copy(s.accessed)
-        c.created.append_copy(s.created)
-        c.style.append_copy(s.style)
-        c.ignored += s.ignored
+        let of = std.mem.replace(mut sinks[k].runs, move [])
+        for j in 0..of.len() {
+            let run = of[j]
+            let end = if j + 1 < of.len() { offset[k] + of[j + 1].start } else if k + 1 < sinks.len() { offset[k + 1] } else { total.to_u32() }
+            let start = offset[k] + run.start
+            let global = if run.parent.index == NONE { NONE } else { offset[run.parent.sink.to_u64()] + run.parent.index }
+            for _ in start..end {
+                parent.push(global)
+                c.depth.push(run.depth)
+            }
+            if global != NONE { runs.push(Run { start, end, parent: global }) }
+        }
+        c.ignored += sinks[k].ignored
     }
-    (move c, move parent, move runs, offset[0])
+
+    c.size = gather(mut sinks, total, |mut s: Cols| -> Vec<u64> { std.mem.replace(mut s.size, move []) })
+    c.flags = gather(mut sinks, total, |mut s: Cols| -> Vec<u8> { std.mem.replace(mut s.flags, move []) })
+    c.style = gather(mut sinks, total, |mut s: Cols| -> Vec<u16> { std.mem.replace(mut s.style, move []) })
+    c.modified = gather(mut sinks, total, |mut s: Cols| -> Vec<Stamp> { std.mem.replace(mut s.modified, move []) })
+    c.accessed = gather(mut sinks, total, |mut s: Cols| -> Vec<Stamp> { std.mem.replace(mut s.accessed, move []) })
+    c.created = gather(mut sinks, total, |mut s: Cols| -> Vec<Stamp> { std.mem.replace(mut s.created, move []) })
+    c.ino = gather(mut sinks, total, |mut s: Cols| -> Vec<u64> { std.mem.replace(mut s.ino, move []) })
+    c.nlink = gather(mut sinks, total, |mut s: Cols| -> Vec<u32> { std.mem.replace(mut s.nlink, move []) })
+    c.uid = gather(mut sinks, total, |mut s: Cols| -> Vec<u32> { std.mem.replace(mut s.uid, move []) })
+    c.gid = gather(mut sinks, total, |mut s: Cols| -> Vec<u32> { std.mem.replace(mut s.gid, move []) })
+    c.mode = gather(mut sinks, total, |mut s: Cols| -> Vec<u16> { std.mem.replace(mut s.mode, move []) })
+    for k in 0..sinks.len() {
+        for x in sinks[k].linked { c.linked.push(Linked { node: offset[k] + x.node, ..x }) }
+        for x in sinks[k].links { c.links.push(LinkAt { node: offset[k] + x.node, start: targets[k] + x.start, end: targets[k] + x.end }) }
+        c.targets.push_bytes(sinks[k].targets)
+    }
+    (move c, move parent, move runs)
 }
 
-/// Adds the entries of `c` to `parent` and `runs`, with the entries of sink `k` numbered from
-/// `offset[k]`.
-priv fn add_runs(c: Cols, offset: Vec<u32>, mut parent: Vec<u32>, mut runs: Vec<Run>) {
-    for k in 0..c.runs.len() {
-        let run = c.runs[k]
-        let end = if k + 1 < c.runs.len() { c.runs[k + 1].start } else { c.len().to_u32() }
-        let start = parent.len().to_u32()
-        let global = if run.parent.index == NONE { NONE } else { offset[run.parent.sink.to_u64()] + run.parent.index }
-        for _ in run.start..end { parent.push(global) }
-        if global != NONE { runs.push(Run { start, end: parent.len().to_u32(), parent: global }) }
-    }
+/// Joins one column, which `take` takes out of those of a worker, to a length of `total`. Each part is
+/// freed as soon as it is copied. A column in use has an entry for the root.
+priv fn gather<T: Copy>(mut sinks: Vec<Cols>, total: u64, take: |mut Cols| -> Vec<T>) -> Vec<T> {
+    let out = take(mut sinks[0])
+    if out.is_empty() { return out }
+    out.reserve(total - out.len())
+    for k in 1..sinks.len() { out.append_copy(take(mut sinks[k])) }
+    out
 }
 
 /// Groups `n` entries by parent.
@@ -380,8 +396,8 @@ priv fn Tree.hide_small(t: Tree, min: u64, mut alive: Vec<bool>) -> FileCount {
 /// each of them.
 priv fn Tree.preorder(mut t: Tree, children: Children, alive: Vec<bool>, level: u32) -> Vec<u32> {
     let order: Vec<u32> = Vec.with_capacity(t.cols.len())
-    let stack: Vec<u32> = [t.root]
-    t.cols.flags[t.root.to_u64()] |= IS_LAST
+    let stack: Vec<u32> = [0]
+    t.cols.flags[0] |= IS_LAST
     while stack.try_pop() is .Some(i) {
         order.push(i)
         if t.cols.depth[i.to_u64()] >= level { continue }

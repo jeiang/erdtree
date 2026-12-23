@@ -133,7 +133,7 @@ priv fn RowFormat.fill_paths(mut f: RowFormat, t: Tree, level: u32) {
     for id in t.order {
         let i = id.to_u64()
         let kind = t.cols.flags[i]
-        if id == t.root || t.cols.depth[i] >= level || kind & KIND_MASK != KIND_DIR && kind & IS_LINK == 0 { continue }
+        if id == 0 || t.cols.depth[i] >= level || kind & KIND_MASK != KIND_DIR && kind & IS_LINK == 0 { continue }
         let (from, to) = f.path_of[t.parent[i].to_u64()]
         let start = f.paths.len()
         f.paths.resize(start + (to - from).to_u64(), 0)
@@ -255,7 +255,7 @@ pub fn RowFormat.write_row(f: RowFormat, t: Tree, id: u32, mut m: RowMemory, mut
     // Links and flat rows are not bold.
     let light = flat || target is .Some(_)
     if f.color { out.push_bytes(if light { f.plain[style].open } else { f.bold[style].open }) }
-    if flat && id != t.root {
+    if flat && id != 0 {
         let (from, to) = f.path_of[t.parent[i].to_u64()]
         out.push_bytes(f.paths.view_range(from.to_u64(), to.to_u64()))
     }

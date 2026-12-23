@@ -1,17 +1,6 @@
 /// Line and word counts of files that are UTF-8 text.
 namespace erd
 
-/// The lines or words of the file `name`, which ends in a NUL, in the directory open as `dir`, or
-/// `NO_SIZE` if it cannot be read or is not UTF-8. A final line without a terminator counts, and
-/// words are separated by Unicode white space. `size` is the length of the file, or 0 if unknown:
-/// after that many bytes the read that would find its end is saved.
-pub fn count_text(dir: i32, name: [u8], words: bool, size: u64, mut buf: std.bytes.Bytes) -> u64 needs { Sys } {
-    let fd = try { open_at(dir, name, false, true)? } catch { std.os.Errno { .. } => return NO_SIZE }
-    let n = count_open(fd, words, size, mut buf)
-    let _ = Sys.close(fd)
-    n
-}
-
 /// What was counted in the text so far.
 @derive(Copy)
 priv struct Counter {
@@ -20,7 +9,11 @@ priv struct Counter {
     pub inside: bool = false
 }
 
-priv fn count_open(fd: i32, words: bool, size: u64, mut buf: std.bytes.Bytes) -> u64 needs { Sys } {
+/// The lines or words of the file open as `fd`, or `NO_SIZE` if it cannot be read or is not UTF-8. A
+/// final line without a terminator counts, and words are separated by Unicode white space. `size` is
+/// the length of the file, or 0 if unknown: after that many bytes the read that would find its end is
+/// saved.
+pub fn count_text(fd: i32, words: bool, size: u64, mut buf: std.bytes.Bytes) -> u64 needs { Sys } {
     let c = Counter {}
     // Bytes of a character that the last read cut, at the start of `buf`.
     let kept: u64 = 0

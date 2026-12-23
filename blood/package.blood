@@ -18,6 +18,7 @@ Package {
             "readlinkat",
             "read",
             "close",
+            "syscall",
             "usleep",
             "signal",
             "realpath",

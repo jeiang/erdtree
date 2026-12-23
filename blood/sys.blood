@@ -115,6 +115,7 @@ pub shareable extern service Sys {
     @target(os: "macos") fn sysctl_i32(name: std.ffi.CStr, mut out: i32, mut len: u64, newp: u64, newlen: u64) -> i32 = "sysctlbyname";
     @target(os: "macos") fn listxattr_mac(@ptr path: [u8], names: u64, size: u64, position: u32, options: i32) -> i64 = "listxattr";
     @target(os: "linux") fn listxattr_linux(@ptr path: [u8], names: u64, size: u64) -> i64 = "listxattr";
+    @target(os: "linux") fn listxattrat(number: i64, dir: i64, @ptr name: [u8], flags: u64, names: u64, size: u64) -> i64 fails { std.os.Errno } = "syscall";
     @target(os: "linux", os: "macos") fn openat(dir: i32, @ptr name: [u8], flags: i32, ...mode: u32) -> i32 fails { std.os.Errno } = "openat";
     @target(os: "linux", os: "macos") fn fstatat(dir: i32, @ptr name: [u8], mut st: std.sys.CStat, flags: i32) -> i32 fails { std.os.Errno } = "fstatat";
     @target(os: "linux", os: "macos") fn fstat(fd: i32, mut st: std.sys.CStat) -> i32 fails { std.os.Errno } = "fstat";
@@ -135,10 +136,11 @@ pub shareable extern service Sys {
 }
 
 /// Opens the entry `name`, which ends in a NUL, of the directory open as `dir`, as a directory or
-/// else for reading. A symlink is only followed with `follow`.
+/// else for reading, without waiting for the other end of a FIFO. A symlink is only followed with
+/// `follow`.
 pub fn open_at(dir: i32, name: [u8], directory: bool, follow: bool) -> i32 needs { Sys } fails { std.os.Errno } {
     let flags = std.os.O_RDONLY | std.os.O_CLOEXEC
-    if directory { flags |= std.os.o_directory() }
+    flags |= if directory { std.os.o_directory() } else { std.os.O_NONBLOCK }
     if !follow { flags |= std.os.o_nofollow() }
     loop {
         return try { Sys.openat(dir, name, flags, 0)? } catch {
@@ -260,6 +262,20 @@ pub fn user_name(uid: u32) -> Option<str> needs { Sys } { name_at(Sys.getpwuid(u
 
 /// The name of group `gid`, if it has one. Not thread-safe.
 pub fn group_name(gid: u32) -> Option<str> needs { Sys } { name_at(Sys.getgrgid(gid)) }
+
+/// Whether the entry `name`, which ends in a NUL, of the directory open as `dir` has extended attributes,
+/// following a symlink; `.None` when the system cannot tell without its path. A failing call means none.
+pub fn has_xattrs_at(dir: i32, name: [u8]) -> Option<bool> needs { Sys } {
+    if std.os.target() is .Linux {
+        // Linux has it since 6.13, with this number on x86-64 and arm64. A sandbox may refuse it with `EPERM`.
+        try { return .Some(Sys.listxattrat(465, dir.to_i64(), name, 0, 0, 0)? > 0) } catch {
+            std.os.Errno { code } => return if code == ENOSYS || code == std.os.EPERM { .None } else { .Some(false) },
+        }
+    }
+    .None
+}
+
+priv const ENOSYS: i32 = 38
 
 /// Whether the entry at `path`, which ends in a NUL, has extended attributes, following a symlink.
 /// A failing call means none.

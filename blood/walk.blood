@@ -104,7 +104,7 @@ priv enum Job {
     /// Entries of a large directory: a part of its listing.
     Names { dir: Dir, place: Place, list: std.bytes.Bytes, at: std.os.DirCursor }
     /// Files whose text has to be counted, as in `Worker.files`.
-    Files { dir: Dir, place: Place, files: std.bytes.Bytes }
+    Files { dir: Dir, place: Place, files: Vec<TextFile>, names: std.bytes.Bytes }
 }
 
 /// What a worker held when it started on a directory.
@@ -146,16 +146,28 @@ priv struct Worker {
     /// A directory the caller of `read_dir` has to read on, alone or with others.
     pub large: Option<Large> = .None
     /// The files of the current directory whose text has to be counted. Each costs a whole read, so
-    /// they are put off to be shared one by one: its kind with `PUT_OFF`, its name and a NUL.
-    pub files: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// they are put off to be shared one by one.
+    pub files: Vec<TextFile> = []
+    pub file_names: std.bytes.Bytes = std.bytes.Bytes.new()
     /// The directory of `files`, which the caller of `read_dir` has to finish.
     pub counting: Option<(Dir, Mark)> = .None
     /// The count of the entry that is recorded.
     pub counted: u64 = NO_SIZE
-    /// Directories read.
-    pub dirs: u64 = 0
+    /// Whether extended attributes have to be looked up by path.
+    pub by_path: bool = false
     /// Whether each device seen is an APFS volume.
     pub volumes: Vec<(u64, bool)> = []
+}
+
+/// A file whose text has to be counted. Its name and a NUL are `at..end` of the names beside it.
+@derive(Copy)
+priv struct TextFile {
+    pub at: u32
+    pub end: u32
+    pub is_link: bool
+    /// Whether `m` is its metadata, or that of its target when links are followed; else it has the kind only.
+    pub known: bool
+    pub m: Meta
 }
 
 /// The buffers of a worker. The second one holds the next part of a directory that does not fit.
@@ -165,7 +177,7 @@ priv struct Buffers {
 }
 
 priv fn Buffers.new() -> Buffers {
-    Buffers { list: std.bytes.Bytes.zeroed(LIST_BYTES), more: std.bytes.Bytes.zeroed(LIST_BYTES) }
+    Buffers { list: std.bytes.Bytes.zeroed(LIST_BYTES), more: std.bytes.Bytes.new() }
 }
 
 /// Walks `plan.root` and returns the columns of each worker; the root is the first entry of the
@@ -179,7 +191,7 @@ pub fn walk(plan: WalkPlan) -> Vec<Cols> needs { Sys, std.os.Libc, std.sys.Clock
     loop {
         if plan.threads > 1 && (w.large is .Some(_) || w.counting is .Some(_) || w.subs.len() > 1 && std.sys.Clock.now() - started >= SOLO_NS) { break }
         if w.large is .Some(big) { read_large(plan, mut w, mut bufs, big, |_l: std.bytes.Bytes, _c: std.os.DirCursor, _d: Dir, _w: Worker| -> bool { false }) }
-        if w.counting is .Some((dir, mark)) { count_files(plan, mut w, mut bufs, dir, mark, |_f: [u8], _d: Dir, _w: Worker| -> bool { false }) }
+        if w.counting is .Some((dir, mark)) { count_files(plan, mut w, mut bufs, dir, mark, |_f: [TextFile], _n: [u8], _d: Dir, _w: Worker| -> bool { false }) }
         if w.frames.is_empty() { break }
         step(plan, mut w, mut bufs)
     }
@@ -257,11 +269,12 @@ priv fn work(
                 w.visit_names(plan, dir, list, at)
                 if w.files.is_empty() { w.end_dir(plan, dir, mark) } else { w.counting = .Some((dir, mark)) }
             },
-            .Files { dir, place, files } => {
+            .Files { dir, place, files, names } => {
                 w.move_to(move place)
                 w.at = w.path.len()
                 w.counting = .Some((dir, w.mark(w.path.len() - 1)))
                 w.files = move files
+                w.file_names = move names
             },
         }
         drain(plan, mut w, mut bufs, jobs, pending, idle)
@@ -280,8 +293,8 @@ priv fn drain(
             })
         }
         if w.counting is .Some((dir, mark)) {
-            count_files(plan, mut w, mut bufs, dir, mark, |files: [u8], dir: Dir, from: Worker| -> bool {
-                idle.load(std.sync.Ordering.Relaxed) > 0 && give_files(from, files, dir, jobs, pending)
+            count_files(plan, mut w, mut bufs, dir, mark, |files: [TextFile], names: [u8], dir: Dir, from: Worker| -> bool {
+                idle.load(std.sync.Ordering.Relaxed) > 0 && give_files(from, files, names, dir, jobs, pending)
             })
         }
         if w.frames.is_empty() { break }
@@ -308,12 +321,16 @@ priv fn give_names(
 }
 
 /// Gives `files` of `dir`, the current directory of `w`, to another worker. Returns whether it did.
-priv fn give_files(w: Worker, files: [u8], dir: Dir, jobs: std.sync.Channel<Job>, pending: std.sync.Atomic<u64>) -> bool needs { Sys } {
+priv fn give_files(w: Worker, files: [TextFile], names: [u8], dir: Dir, jobs: std.sync.Channel<Job>, pending: std.sync.Atomic<u64>) -> bool needs { Sys } {
     let fd = dup_fd(dir.fd)
     if fd < 0 { return false }
+    let from = files[0].at
+    let given: Vec<TextFile> = Vec.with_capacity(files.len())
+    for x in files { given.push(TextFile { at: x.at - from, end: x.end - from, ..x }) }
     let _ = pending.fetch_add(1, std.sync.Ordering.AcqRel)
     let _ = jobs.send(move Job.Files {
-        dir: Dir { fd, ..dir }, place: w.place(w.at, w.rules.chain.len(), w.above.len()), files: std.bytes.Bytes.from_vec(files.to_vec()),
+        dir: Dir { fd, ..dir }, place: w.place(w.at, w.rules.chain.len(), w.above.len()), files: move given,
+        names: std.bytes.Bytes.from_vec(names[from.to_u64()..files[files.len() - 1].end.to_u64()].to_vec()),
     })
     true
 }
@@ -488,7 +505,6 @@ priv fn Worker.give_up_oldest(mut w: Worker) needs { Sys } {
 priv fn read_dir(
     plan: WalkPlan, mut w: Worker, mut bufs: Buffers, fd: i32, node: NodeRef, depth: u32, m: Meta, bulk: bool,
 ) needs { Sys, std.os.Libc } {
-    w.dirs += 1
     let mark = w.mark(w.path.len())
     if plan.follow { w.above.push((m.dev, m.ino)) }
     let dir = Dir { fd, node, depth, dev: m.dev, entries: 0, bulk }
@@ -585,6 +601,7 @@ priv fn read_bulk(plan: WalkPlan, mut w: Worker, mut bufs: Buffers, dir: Dir, ma
 
 /// Reads `dir` name by name. One whose listing does not fit a buffer is left in `w.large`.
 priv fn read_names(plan: WalkPlan, mut w: Worker, mut bufs: Buffers, dir: Dir, mark: Mark) needs { Sys, std.os.Libc } {
+    if bufs.more.is_empty() { bufs.more = std.bytes.Bytes.zeroed(LIST_BYTES) }
     let opened = std.os.DirFd.from_raw(dir.fd)
     let cur = std.os.DirCursor.new()
     let some = next_chunk(mut cur, opened, mut bufs.list)
@@ -678,8 +695,7 @@ priv fn Worker.visit(mut w: Worker, plan: WalkPlan, dir: Dir, cname: [u8], kind:
         return
     }
     if plan.metric >= METRIC_LINES && kind != KIND_DIR {
-        w.files.push_byte(kind | PUT_OFF)
-        w.files.push_bytes(cname)
+        w.put_off(cname, kind == KIND_SYMLINK, known, if known { m } else { Meta { kind } })
     } else if known {
         let _ = w.record(plan, dir.fd, cname, name, dir.node, dir.depth, m, kind == KIND_SYMLINK)
     } else if stat_at(dir.fd, cname, false, plan.fields) is .Some(got) {
@@ -713,8 +729,7 @@ priv fn Worker.visit_looked_up(mut w: Worker, plan: WalkPlan, dir: Dir, cname: [
         return
     }
     if plan.metric >= METRIC_LINES && m.kind != KIND_DIR {
-        w.files.push_byte(m.kind | PUT_OFF | (if is_link && plan.follow { FOLLOWED } else { 0 }))
-        w.files.push_bytes(cname)
+        w.put_off(cname, is_link, true, m)
         return
     }
     let index = w.record(plan, dir.fd, cname, name, dir.node, dir.depth, m, is_link)
@@ -726,6 +741,12 @@ priv fn Worker.visit_looked_up(mut w: Worker, plan: WalkPlan, dir: Dir, cname: [
 priv fn Worker.leave_for_later(mut w: Worker, cname: [u8], node: NodeRef, follow: bool) {
     w.subs.push(Sub { at: w.sub_names.len().to_u32(), len: (cname.len() - 1).to_u32(), node, follow })
     w.sub_names.push_bytes(cname)
+}
+
+priv fn Worker.put_off(mut w: Worker, cname: [u8], is_link: bool, known: bool, m: Meta) {
+    let at = w.file_names.len().to_u32()
+    w.file_names.push_bytes(cname)
+    w.files.push(TextFile { at, end: w.file_names.len().to_u32(), is_link, known, m })
 }
 
 /// Whether the ignore rules or the filter skip the entry `name` of the current directory.
@@ -765,10 +786,9 @@ priv fn Worker.record(
     if m.nlink > 1 || plan.follow && m.kind == KIND_DIR { w.cols.linked.push(Linked { node: index, dev: m.dev, ino: m.ino }) }
 
     let runs = w.cols.runs.len()
-    if runs == 0 || w.cols.runs[runs - 1].parent != parent { w.cols.runs.push(ParentRun { start: index, parent }) }
+    if runs == 0 || w.cols.runs[runs - 1].parent != parent { w.cols.runs.push(ParentRun { start: index, depth, parent }) }
     w.cols.names.push_bytes(name)
     w.cols.name_end.push(w.cols.names.len().to_u32())
-    w.cols.depth.push(depth)
     w.cols.size.push(size)
     if plan.fields.mode { w.cols.mode.push(m.mode) }
     if plan.fields.modified { w.cols.modified.push(m.modified) }
@@ -783,46 +803,54 @@ priv fn Worker.record(
         w.cols.nlink.push(m.nlink)
         w.cols.uid.push(m.uid)
         w.cols.gid.push(m.gid)
-        if depth <= plan.level && !m.no_xattrs && w.xattrs(dir, name, depth) { flags |= HAS_XATTRS }
+        if depth <= plan.level && !m.no_xattrs && w.xattrs(dir, cname, depth) { flags |= HAS_XATTRS }
     }
     w.cols.flags.push(flags)
     index
 }
 
-/// In `files`: a followed symlink.
-priv const FOLLOWED: u8 = 64
-/// In `files`: keeps the kind apart from a NUL.
-priv const PUT_OFF: u8 = 128
-
-/// Looks up, counts and records the files put off in `dir`. Before each one, `give` offers half of the
-/// rest to other workers.
+/// Counts and records the files put off in `dir`. Before each one, `give` offers half of the rest to
+/// other workers.
 priv fn count_files(
-    plan: WalkPlan, mut w: Worker, mut bufs: Buffers, dir: Dir, mark: Mark, give: |[u8], Dir, Worker| -> bool,
+    plan: WalkPlan, mut w: Worker, mut bufs: Buffers, dir: Dir, mark: Mark, give: |[TextFile], [u8], Dir, Worker| -> bool,
 ) needs { Sys, std.os.Libc } {
     w.counting = .None
-    let files = std.mem.replace(mut w.files, move std.bytes.Bytes.new())
+    let files = std.mem.replace(mut w.files, move [])
+    let names = std.mem.replace(mut w.file_names, move std.bytes.Bytes.new())
     let at: u64 = 0
     let end = files.len()
     while at < end {
-        let next = std.bytes.find_byte(files, at, end, 0) + 1
-        let half = std.bytes.find_byte(files, next + (end - next) / 2, end, 0) + 1
-        if half < end && give(files.view_range(half, end), dir, w) { end = half }
-        let kind = files.byte(at) & ~PUT_OFF
-        let cname = files.view_range(at + 1, next)
-        at = next
-        let is_link = kind == KIND_SYMLINK || kind & FOLLOWED != 0
-        let .Some(m) = stat_at(dir.fd, cname, kind & FOLLOWED != 0, plan.fields) else {
-            w.cols.ignored += 1
-            continue
+        let x = files[at]
+        at += 1
+        let half = at + (end - at) / 2
+        if half < end && give(files.view_of()[half..end], names, dir, w) { end = half }
+        let cname = names.view_range(x.at.to_u64(), x.end.to_u64())
+        let m = x.m
+        let fd: i32 = -1
+        if !x.known {
+            // Opening a file first saves looking up its name twice.
+            if m.kind == KIND_FILE { fd = open_file(dir.fd, cname, false) }
+            let got = if fd >= 0 { stat_fd(fd, plan.fields) } else { stat_at(dir.fd, cname, false, plan.fields) }
+            if got is .Some(found) { m = found } else {
+                w.cols.ignored += 1
+                if fd >= 0 { let _ = Sys.close(fd) }
+                continue
+            }
         }
         if m.kind == KIND_FILE || m.kind == KIND_SYMLINK && !plan.follow {
+            if fd < 0 { fd = open_file(dir.fd, cname, true) }
             // The size of a symlink is not that of the file it leads to.
-            w.counted = count_text(dir.fd, cname, plan.metric == METRIC_WORDS, if is_link { 0 } else { m.size }, mut bufs.list)
+            if fd >= 0 { w.counted = count_text(fd, plan.metric == METRIC_WORDS, if x.is_link { 0 } else { m.size }, mut bufs.list) }
         }
-        let _ = w.record(plan, dir.fd, cname, cname[0..cname.len() - 1], dir.node, dir.depth, m, is_link)
+        if fd >= 0 { let _ = Sys.close(fd) }
+        let _ = w.record(plan, dir.fd, cname, cname[0..cname.len() - 1], dir.node, dir.depth, m, x.is_link)
         w.counted = NO_SIZE
     }
     w.end_dir(plan, dir, mark)
+}
+
+priv fn open_file(dir: i32, cname: [u8], follow: bool) -> i32 needs { Sys } {
+    try { open_at(dir, cname, false, follow)? } catch { std.os.Errno { .. } => -1 }
 }
 
 /// Records what the symlink `node` points to.
@@ -836,11 +864,17 @@ priv fn Worker.record_target(mut w: Worker, dir: i32, cname: [u8], node: u32) ne
     w.cols.links.push(LinkAt { node, start, end: w.cols.targets.len().to_u32() })
 }
 
-/// Whether the entry `name` of the current directory, at `depth`, has extended attributes. The path
-/// may lead to it already: that of the root and of an opened directory does, and `skips` leaves it so.
-priv fn Worker.xattrs(mut w: Worker, dir: i32, name: [u8], depth: u32) -> bool needs { Sys } {
+/// Whether the entry of the current directory at `depth` has extended attributes: `cname` finds it in the
+/// directory open as `dir`. Its path may be there already: that of the root and of an opened directory
+/// is, and `skips` leaves it.
+priv fn Worker.xattrs(mut w: Worker, dir: i32, cname: [u8], depth: u32) -> bool needs { Sys } {
+    if !w.by_path {
+        if has_xattrs_at(dir, cname) is .Some(has) { return has }
+        w.by_path = true
+    }
     let len = w.path.len()
-    if depth > 0 && dir >= 0 && !w.path.view_of().ends_with(name) {
+    let name = cname[0..cname.len() - 1]
+    if depth > 0 && !w.path.view_of().ends_with(name) {
         w.path.truncate(w.at)
         w.path.push_bytes(name)
     }
