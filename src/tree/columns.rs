@@ -262,7 +262,7 @@ impl Sink for Collector {
         }
 
         if let Some(resolver) = self.resolver {
-            let style = resolver.style(record.name, stat, || !record.target_exists());
+            let style = resolver.style(record.name, stat, || record.target_kind().is_none());
             let style = self.intern_style(style);
             self.cols.style.push(style);
         }
@@ -612,6 +612,15 @@ fn size(probe: Probe, record: &Record<'_>, file_type: Kind, scratch: &mut Vec<u8
     let sized = file_type.is_file() || file_type.is_symlink() && !probe.follow;
 
     if probe.suppress_size || !sized {
+        return None;
+    }
+
+    // An unfollowed symlink is counted as the file it leads to. Opening a FIFO would wait for a
+    // writer, and reading a device may never end.
+    if probe.disk_usage.reads_files()
+        && file_type.is_symlink()
+        && !record.target_kind().is_some_and(Kind::is_file)
+    {
         return None;
     }
 

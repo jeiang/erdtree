@@ -6,6 +6,7 @@ use std::{
     ffi::{CStr, c_int, c_long},
     io,
     os::fd::RawFd,
+    ptr::NonNull,
 };
 
 /// No flag beyond the common ones is needed to open a file.
@@ -39,43 +40,53 @@ pub fn stat_fd(fd: RawFd, fields: Fields) -> io::Result<Stat> {
     Ok(from_stat(&unsafe { buf.assume_init() }, fields))
 }
 
-/// Calls `f` with the name and `d_type` of every entry of the directory open as `fd` but `.` and
-/// `..`, until it returns `false`. Reads through a duplicate of `fd`, which stays open; a
-/// directory that cannot be read has no entries.
-pub fn for_each_readdir(fd: RawFd, mut f: impl FnMut(&[u8], u8) -> bool) {
-    // SAFETY: `fd` is open; the duplicate is owned by the stream from here on.
-    let dup = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
-    if dup < 0 {
-        return;
-    }
-    // SAFETY: `dup` is an open directory descriptor.
-    let stream = unsafe { libc::fdopendir(dup) };
-    if stream.is_null() {
-        // SAFETY: `dup` is open and owned here.
-        unsafe { libc::close(dup) };
-        return;
-    }
+/// The entries of a directory, read with `readdir`.
+pub struct Names(NonNull<libc::DIR>);
 
-    loop {
-        // SAFETY: `stream` is an open directory stream.
-        let ent = unsafe { libc::readdir(stream) };
-        if ent.is_null() {
-            break;
+impl Names {
+    /// Reads the directory open as `fd` through a duplicate of `fd`, which stays open; `None` if
+    /// it cannot be read.
+    pub fn new(fd: RawFd) -> Option<Self> {
+        // SAFETY: `fd` is open; the duplicate is owned by the stream from here on.
+        let dup = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
+        if dup < 0 {
+            return None;
         }
-        // SAFETY: `readdir` returned a valid entry, whose name is NUL-terminated.
-        let (name, d_type) = unsafe { (CStr::from_ptr((*ent).d_name.as_ptr()), (*ent).d_type) };
-        let name = name.to_bytes();
-        if name == b"." || name == b".." {
-            continue;
+        // SAFETY: `dup` is an open directory descriptor.
+        let stream = NonNull::new(unsafe { libc::fdopendir(dup) });
+        if stream.is_none() {
+            // SAFETY: `dup` is open and owned here.
+            unsafe { libc::close(dup) };
         }
-
-        if !f(name, d_type) {
-            break;
-        }
+        stream.map(Self)
     }
 
-    // SAFETY: `stream` is open and owned here.
-    unsafe { libc::closedir(stream) };
+    /// The name and `d_type` of the next entry but `.` and `..`; `None` at the end.
+    pub fn read(&mut self) -> Option<(&[u8], u8)> {
+        loop {
+            // SAFETY: the stream is open.
+            let ent = NonNull::new(unsafe { libc::readdir(self.0.as_ptr()) })?.as_ptr();
+            // SAFETY: `readdir` returned an entry with a NUL-terminated name, valid until the
+            // next call. It may be shorter than `dirent`, so no reference to it is made.
+            let (name, d_type) = unsafe {
+                (
+                    CStr::from_ptr((&raw const (*ent).d_name).cast()),
+                    (*ent).d_type,
+                )
+            };
+
+            if name != c"." && name != c".." {
+                return Some((name.to_bytes(), d_type));
+            }
+        }
+    }
+}
+
+impl Drop for Names {
+    fn drop(&mut self) {
+        // SAFETY: the stream is open and owned here.
+        unsafe { libc::closedir(self.0.as_ptr()) };
+    }
 }
 
 /// A [`Stat`] with the values `std::fs::Metadata` gives for `s`; only the timestamps in `fields`
@@ -93,6 +104,7 @@ fn from_stat(s: &libc::stat, fields: Fields) -> Stat {
         nlink: u64::from(s.st_nlink),
         uid: s.st_uid,
         gid: s.st_gid,
+        no_xattrs: false,
         modified: time(fields.modified, s.st_mtime, s.st_mtime_nsec),
         accessed: time(fields.accessed, s.st_atime, s.st_atime_nsec),
         created: time(fields.created, s.st_birthtime, s.st_birthtime_nsec),

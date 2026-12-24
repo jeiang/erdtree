@@ -49,17 +49,18 @@ impl Lister {
     }
 
     /// Reads every entry of `dir` into `listing` and notes ignore-relevant names in `found`.
-    /// The metadata of the directory and whether its entries are only counted matter on macOS
-    /// only.
+    /// Returns whether more may follow, which is never so here. The metadata of the directory and
+    /// whether its entries are only counted matter to the descriptor-based listers.
     pub fn fill(
         &mut self,
         listing: &mut Listing,
-        dir: Opened,
+        dir: &mut Opened,
         _stat: Option<&Stat>,
         _count_only: bool,
+        _part: usize,
         found: &mut rules::Found,
-    ) {
-        for entry in dir.0 {
+    ) -> bool {
+        for entry in &mut dir.0 {
             let Ok(entry) = entry else {
                 listing.unusable += 1;
                 continue;
@@ -78,6 +79,8 @@ impl Lister {
                 listing.std.push(entry);
             }
         }
+
+        false
     }
 }
 

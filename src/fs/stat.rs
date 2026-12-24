@@ -151,6 +151,9 @@ pub struct Stat {
     pub uid: u32,
     #[cfg(unix)]
     pub gid: u32,
+    /// Whether the listing told that the entry has no extended attributes.
+    #[cfg(target_os = "macos")]
+    pub no_xattrs: bool,
     pub modified: Option<SystemTime>,
     pub accessed: Option<SystemTime>,
     pub created: Option<SystemTime>,
@@ -187,6 +190,8 @@ impl Stat {
             uid: md.uid(),
             #[cfg(unix)]
             gid: md.gid(),
+            #[cfg(target_os = "macos")]
+            no_xattrs: false,
             modified: fields.modified.then(|| md.modified().ok()).flatten(),
             accessed: fields.accessed.then(|| md.accessed().ok()).flatten(),
             created: fields.created.then(|| md.created().ok()).flatten(),

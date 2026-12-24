@@ -18,6 +18,21 @@ static STATX: Probed = Probed::new();
 /// and without it the kernel refuses (`EOVERFLOW`) to open a file of 2 GiB or more.
 pub const OPEN_FLAGS: c_int = libc::O_LARGEFILE;
 
+/// Makes room for 1024 open files, if the limit allows as many. To be called before the first
+/// thread starts: once threads share the table of open files, the kernel enlarges it only after
+/// waiting for every CPU (`synchronize_rcu`), and every `open` stops for milliseconds.
+pub fn reserve_open_files() {
+    const LAST: c_int = 1023;
+
+    // SAFETY: duplicates standard error, which may be closed, and closes the duplicate.
+    unsafe {
+        let fd = libc::fcntl(libc::STDERR_FILENO, libc::F_DUPFD_CLOEXEC, LAST);
+        if fd >= 0 {
+            libc::close(fd);
+        }
+    }
+}
+
 /// Reads directory entries of `fd` into `buf` with `getdents64`. Returns the number of bytes
 /// read; zero is the end of the directory.
 pub fn getdents(fd: RawFd, buf: &mut [u8]) -> io::Result<usize> {

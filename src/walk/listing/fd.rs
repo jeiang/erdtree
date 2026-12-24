@@ -59,12 +59,15 @@ impl Access {
     }
 }
 
-/// An open directory, not listed yet.
+/// An open directory, of which the entries up to some point are listed.
 pub struct Opened {
-    pub dir: DirFd,
+    pub dir: Arc<DirFd>,
     /// Whether its job asked for a bulk read.
     #[cfg(target_os = "macos")]
     pub bulk: bool,
+    /// Where its entries are read from, once it is listed with `readdir`.
+    #[cfg(target_os = "macos")]
+    pub names: Option<at::Names>,
 }
 
 impl Opened {
@@ -93,9 +96,11 @@ pub fn open(path: &Path, access: &Access, budget: &Arc<Budget>) -> Option<Opened
             },
             result => {
                 return result.ok().map(|fd| Opened {
-                    dir: DirFd::new(fd, Arc::clone(budget)),
+                    dir: Arc::new(DirFd::new(fd, Arc::clone(budget))),
                     #[cfg(target_os = "macos")]
                     bulk: access.bulk,
+                    #[cfg(target_os = "macos")]
+                    names: None,
                 });
             },
         }

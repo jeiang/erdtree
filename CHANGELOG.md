@@ -13,6 +13,10 @@ This project adheres to [Semantic Versioning](http://semver.org/).
   - Linux: when the cache is cold, the walk adds threads while it waits on the file system (up to 8 times `--threads`, at most 64), unless `--threads` is set explicitly. Tiny trees start no extra threads.
   - Sorting uses precomputed keys and all threads; `--level` limits sorting and ordering to the shown levels; column widths, path building for flat layouts, the long view's times, permissions and owners, and human-readable sizes are computed without per-row allocation.
 - macOS: directories are read with `getattrlistbulk` (names and metadata in one call per batch, instead of `readdir` plus one `lstat` per entry) relative to their parent's descriptor; the default thread count is the number of performance cores, since more threads multiply kernel time on APFS; and the binary links only `libSystem` (start-up 4.5 ms to 3.0 ms). Measured on an Apple silicon Mac (5 performance cores) with a warm cache over 55 scenarios with unchanged output: mean speedup 1.64x on the held-out scenarios; for example 88,000 crate sources 177 ms to 94 ms, 64,000 entries in small directories 234 ms to 130 ms, `-d word` over 45,000 small files 1.64 s to 0.39 s, a 27-entry tree 4.4 ms to 3.4 ms.
+- macOS: the long view (`--long`) looks up extended attributes only of files whose listing does not already rule them out: 45,000 entries with a warm cache 45 ms to 33 ms.
+- With several threads, a large directory (more than about 2,000 entries, on macOS 16,000) is visited while it is still being listed: 100,000 files in one directory with a warm cache 91 ms to 59 ms on macOS, 33 ms to 21 ms on Linux.
+- Release binaries are built with fat link-time optimization and stripped: 4.6 MB to 2.4 MB on macOS, 5.6 MB to 3.2 MB on Linux. They abort on a panic, after restoring the terminal.
+- Linux: with many threads, the walk no longer stops for milliseconds while the kernel enlarges its table of open files: 88,000 crate sources with `--threads 48` and a warm cache 20 ms to 14 ms.
 
 ### Changed
 - An inode reached more than once (hard links, or a directory reached again through `--follow`) now always counts towards the directory of the entry not reached through a symlink, then of the entry with the least path. Before, the directory that got the size depended on the order in which directories were read. Totals are unchanged.
@@ -27,6 +31,7 @@ This project adheres to [Semantic Versioning](http://semver.org/).
 - The legacy `.erdtreerc` config file (deprecated since 3.x) and `$ERDTREE_CONFIG_PATH` are no longer read; an existing `.erdtreerc` is silently ignored. Move its options to `.erdtree.toml`.
 
 ### Bug Fixes
+- `--disk-usage line` and `word` never finished on a symlink to a FIFO without a writer, or to a device without an end such as `/dev/zero`. Of symlinks only those to regular files are read now; the others show `-`.
 - With a config file, an option value or a directory that starts with `-` lost its meaning: `--pattern=-a` failed with `unexpected argument '-a'`, and `erd -- -x` walked the current directory with `--one-file-system`. Both now behave as without a config.
 - The default `--time-format` showed the two-digit ISO week year, so a file modified on 30 December 2024 showed `25`. It now shows the calendar year.
 - Directories whose path is longer than `PATH_MAX` are now walked (on Linux and macOS), including their ignore files and `--follow` loop checks; before, they were silently left out.

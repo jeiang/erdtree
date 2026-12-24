@@ -27,9 +27,9 @@ use linux as sys;
 use macos as sys;
 
 #[cfg(target_os = "linux")]
-pub use linux::{for_each_dirent, getdents, inode_order_is_useless};
+pub use linux::{for_each_dirent, getdents, inode_order_is_useless, reserve_open_files};
 #[cfg(target_os = "macos")]
-pub use macos::for_each_readdir;
+pub use macos::Names;
 pub use sys::stat_fd;
 
 /// An entry named `name` in the directory open as `dir`.
@@ -183,11 +183,6 @@ pub fn lstat_path(path: &Path, fields: Fields) -> io::Result<Stat> {
     with_path(path, |path| {
         sys::stat_raw(libc::AT_FDCWD, path, libc::AT_SYMLINK_NOFOLLOW, fields)
     })
-}
-
-/// Whether following the symlink `at` reaches something that exists.
-pub fn target_exists(at: At<'_>) -> bool {
-    stat_at(at, true, Fields::default()).is_ok()
 }
 
 /// Raises the soft limit of open files towards the hard limit, and returns the limit in force.
@@ -357,27 +352,6 @@ pub(super) mod test {
         symlink("dir", dir.path().join("dirlink")).unwrap();
         assert!(open("dirlink", false).is_err());
         assert!(open("dirlink", true).is_ok());
-    }
-
-    #[test]
-    fn targets_match_the_path_based_calls() {
-        let dir = tempfile::tempdir().unwrap();
-        let p = |name: &str| dir.path().join(name);
-
-        fs::write(p("plain"), "x").unwrap();
-        symlink("plain", p("link-to-plain")).unwrap();
-        symlink("missing", p("dangling")).unwrap();
-
-        let fd = open_dir_path(dir.path(), true).unwrap();
-
-        for name in ["plain", "link-to-plain", "dangling"] {
-            let c = CString::new(name).unwrap();
-            let at = At {
-                dir: fd.as_raw_fd(),
-                name: &c,
-            };
-            assert_eq!(target_exists(at), p(name).exists(), "{name}");
-        }
     }
 
     /// Bytes with a NUL inside give `EINVAL` whether they fit the stack buffer or not.
