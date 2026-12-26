@@ -6,18 +6,20 @@
 //!
 //! Differences from upstream: the type matcher, explicit ignore files and custom ignore file names
 //! are dropped (`erd` never sets them), and errors while reading ignore files are dropped, keeping
-//! the rules read before them. Matching only answers "ignored" or "not ignored".
+//! the rules read before them. An ignore file with many wildcards becomes several `Gitignore`s
+//! ([`Matcher`]). Matching only answers "ignored" or "not ignored".
 
 use crate::fs::stat::{Kind, Stat};
 use ignore::{
     Match,
-    gitignore::{Gitignore, GitignoreBuilder},
+    gitignore::{Gitignore, GitignoreBuilder, gitconfig_excludes_path},
     overrides::Override,
 };
 use std::{
     ffi::OsStr,
     fs::File,
     io::{self, BufRead},
+    mem,
     path::{Path, PathBuf},
     sync::{Arc, OnceLock},
 };
@@ -65,16 +67,20 @@ struct Common {
     overrides: Override,
     /// Git's global gitignore, read when a repository is first seen: building it compiles a
     /// regular expression, which a walk outside any repository never needs.
-    git_global: OnceLock<Gitignore>,
+    git_global: OnceLock<Matcher>,
     /// Anchors the global gitignore; without it the global gitignore is not used.
     cwd: Option<PathBuf>,
 }
 
 impl Common {
-    fn git_global(&self, opts: Options) -> &Gitignore {
+    fn git_global(&self, opts: Options) -> &Matcher {
         self.git_global.get_or_init(|| match &self.cwd {
-            Some(cwd) if opts.respect_ignore => GitignoreBuilder::new(cwd).build_global().0,
-            _ => Gitignore::empty(),
+            Some(cwd) if opts.respect_ignore => gitconfig_excludes_path()
+                .filter(|path| path.is_file())
+                .map_or_else(Matcher::default, |path| {
+                    Matcher::read(cwd, || File::open(path))
+                }),
+            _ => Matcher::default(),
         })
     }
 }
@@ -90,9 +96,9 @@ struct Inner {
     ident: Option<Ident>,
     parent: Option<Arc<Self>>,
     is_absolute_parent: bool,
-    ignore_matcher: Gitignore,
-    git_ignore_matcher: Gitignore,
-    git_exclude_matcher: Gitignore,
+    ignore_matcher: Matcher,
+    git_ignore_matcher: Matcher,
+    git_exclude_matcher: Matcher,
     /// Whether this directory contains `.git` (or `.jj`).
     has_git: bool,
     /// Whether this directory or an ancestor contains `.git` (or `.jj`).
@@ -173,9 +179,9 @@ impl Rules {
                 ident: None,
                 parent: None,
                 is_absolute_parent: true,
-                ignore_matcher: Gitignore::empty(),
-                git_ignore_matcher: Gitignore::empty(),
-                git_exclude_matcher: Gitignore::empty(),
+                ignore_matcher: Matcher::default(),
+                git_ignore_matcher: Matcher::default(),
+                git_exclude_matcher: Matcher::default(),
                 has_git: false,
                 any_git: false,
                 any_ignore: false,
@@ -249,27 +255,27 @@ impl Rules {
         let has_git = git_type.is_some() || has_jj;
 
         let ignore_matcher = if found.has_ignore {
-            create_gitignore(dir, || open_in(dir, fd, ".ignore"))
+            Matcher::read(dir, || open_in(dir, fd, ".ignore"))
         } else {
-            Gitignore::empty()
+            Matcher::default()
         };
 
         let git_ignore_matcher = if opts.respect_ignore && found.has_git_ignore {
-            create_gitignore(dir, || open_in(dir, fd, ".gitignore"))
+            Matcher::read(dir, || open_in(dir, fd, ".gitignore"))
         } else {
-            Gitignore::empty()
+            Matcher::default()
         };
 
         let git_exclude_matcher = if found.has_git_dir {
             if git_type.is_some_and(Kind::is_file) {
-                resolve_git_commondir(dir, fd).map_or_else(Gitignore::empty, |git_dir| {
-                    create_gitignore(dir, || File::open(git_dir.join("info/exclude")))
+                resolve_git_commondir(dir, fd).map_or_else(Matcher::default, |git_dir| {
+                    Matcher::read(dir, || File::open(git_dir.join("info/exclude")))
                 })
             } else {
-                create_gitignore(dir, || open_in(dir, fd, ".git/info/exclude"))
+                Matcher::read(dir, || open_in(dir, fd, ".git/info/exclude"))
             }
         } else {
-            Gitignore::empty()
+            Matcher::default()
         };
 
         Inner {
@@ -349,13 +355,13 @@ impl Rules {
 
         let mut visit = |ig: &Inner, path: &Path| {
             if m_ignore.is_none() {
-                m_ignore = ig.ignore_matcher.matched(path, is_dir).map(|_| ());
+                m_ignore = ig.ignore_matcher.matched(path, is_dir);
             }
             if any_git && !saw_git && m_gi.is_none() {
-                m_gi = ig.git_ignore_matcher.matched(path, is_dir).map(|_| ());
+                m_gi = ig.git_ignore_matcher.matched(path, is_dir);
             }
             if any_git && !saw_git && m_gi_exclude.is_none() {
-                m_gi_exclude = ig.git_exclude_matcher.matched(path, is_dir).map(|_| ());
+                m_gi_exclude = ig.git_exclude_matcher.matched(path, is_dir);
             }
             saw_git = saw_git || ig.has_git;
         };
@@ -376,7 +382,6 @@ impl Rules {
                 .common
                 .git_global(self.inner.opts)
                 .matched(path, is_dir)
-                .map(|_| ())
         } else {
             Match::None
         };
@@ -449,13 +454,33 @@ fn kind_in(dir: &Path, fd: OpenDir, name: &str) -> Option<Kind> {
         .map(|md| Kind::from(md.file_type()))
 }
 
-/// A gitignore matcher for files below `dir` from the file `open` opens, if it exists. Like
-/// [`GitignoreBuilder::add`], whose lines it adds, it yields whatever rules were read before an
-/// I/O or syntax error.
-fn create_gitignore(dir: &Path, open: impl FnOnce() -> io::Result<File>) -> Gitignore {
-    let mut builder = GitignoreBuilder::new(dir);
+/// Lines with more `{` than this are skipped: `regex` refuses some patterns with groups nested 82
+/// deep, and `globset` overflows the stack at a few thousand, since it calls itself for each.
+const MAX_GROUPS: usize = 80;
 
-    if let Ok(file) = open() {
+/// How many lines with wildcards share a matcher. The memory that `globset` takes for them can grow
+/// with the square of their number: 3000 lines took gigabytes in each thread.
+const RUN: usize = 100;
+
+/// A file with more matchers than this is not applied. Together they take up to 5 KB for each line
+/// and thread.
+const MAX_RUNS: usize = 200;
+
+/// The rules of one ignore file, in runs of its lines; most files are a single run.
+#[derive(Debug, Default)]
+struct Matcher(Vec<Gitignore>);
+
+impl Matcher {
+    /// The rules for files below `dir` from the file `open` opens, if it exists. Like
+    /// [`GitignoreBuilder::add`], it yields whatever rules were read before an I/O or syntax error.
+    fn read(dir: &Path, open: impl FnOnce() -> io::Result<File>) -> Self {
+        let Ok(file) = open() else {
+            return Self::default();
+        };
+        let mut runs = vec![];
+        let mut run = GitignoreBuilder::new(dir);
+        let mut wildcards = 0;
+
         for (i, line) in io::BufReader::new(file).lines().enumerate() {
             let Ok(line) = line else {
                 break;
@@ -468,15 +493,45 @@ fn create_gitignore(dir: &Path, open: impl FnOnce() -> io::Result<File>) -> Giti
                 &line
             };
 
-            let _ = builder.add_line(None, line);
+            if line.contains(['*', '?', '[', '{']) {
+                if line.matches('{').count() > MAX_GROUPS {
+                    continue;
+                }
+                if wildcards == RUN {
+                    runs.push(mem::replace(&mut run, GitignoreBuilder::new(dir)));
+                    if runs.len() == MAX_RUNS {
+                        return Self::default();
+                    }
+                    wildcards = 0;
+                }
+                wildcards += 1;
+            }
+
+            let _ = run.add_line(None, line);
         }
+        runs.push(run);
+
+        Self(
+            runs.iter()
+                .filter_map(|run| run.build().ok())
+                .filter(|run| !run.is_empty())
+                .collect(),
+        )
     }
 
-    builder.build().unwrap_or_else(|_| {
-        GitignoreBuilder::new(dir)
-            .build()
-            .unwrap_or_else(|_| Gitignore::empty())
-    })
+    const fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// What the last line that matches `path` says about it.
+    fn matched(&self, path: &Path, is_dir: bool) -> Match<()> {
+        self.0
+            .iter()
+            .rev()
+            .map(|run| run.matched(path, is_dir).map(|_| ()))
+            .find(|m| !m.is_none())
+            .unwrap_or(Match::None)
+    }
 }
 
 /// The `GIT_COMMON_DIR` of the worktree at `dir`, whose `.git` is a file, which may hold

@@ -17,6 +17,8 @@ This project adheres to [Semantic Versioning](http://semver.org/).
 - With several threads, a large directory (more than about 2,000 entries, on macOS 16,000) is visited while it is still being listed: 100,000 files in one directory with a warm cache 91 ms to 59 ms on macOS, 33 ms to 21 ms on Linux.
 - Release binaries are built with fat link-time optimization and stripped: 4.6 MB to 2.4 MB on macOS, 5.6 MB to 3.2 MB on Linux. They abort on a panic, after restoring the terminal.
 - Linux: with many threads, the walk no longer stops for milliseconds while the kernel enlarges its table of open files: 88,000 crate sources with `--threads 48` and a warm cache 20 ms to 14 ms.
+- Linux: on ext4, Btrfs and tmpfs, a directory is no longer read once more just to find its end: 20,000 small directories with a warm cache 26 ms to 23 ms, 84,000 crate sources 24 ms to 22 ms.
+- The musl builds use the mimalloc allocator, since threads wait for each other in that of musl: 84,000 crate sources with 8 threads and a warm cache 33 ms to 23 ms, 20,000 small directories 30 ms to 24 ms.
 
 ### Changed
 - An inode reached more than once (hard links, or a directory reached again through `--follow`) now always counts towards the directory of the entry not reached through a symlink, then of the entry with the least path. Before, the directory that got the size depended on the order in which directories were read. Totals are unchanged.
@@ -31,6 +33,8 @@ This project adheres to [Semantic Versioning](http://semver.org/).
 - The legacy `.erdtreerc` config file (deprecated since 3.x) and `$ERDTREE_CONFIG_PATH` are no longer read; an existing `.erdtreerc` is silently ignored. Move its options to `.erdtree.toml`.
 
 ### Bug Fixes
+- An ignore file with 3,000 or more lines with wildcards could take gigabytes of memory in every thread, and one with about 12,000 was left out. Files with up to 20,000 such lines now apply, with little memory: 10,000 of them on 20,000 files take 0.2 s and 92 MB.
+- A line of an ignore file with groups (`{a,b}`) nested very deeply switched off the whole file, and with thousands of levels it crashed `erd`. A line with more than 80 groups is now skipped, and the others apply.
 - `--disk-usage line` and `word` never finished on a symlink to a FIFO without a writer, or to a device without an end such as `/dev/zero`. Of symlinks only those to regular files are read now; the others show `-`.
 - With a config file, an option value or a directory that starts with `-` lost its meaning: `--pattern=-a` failed with `unexpected argument '-a'`, and `erd -- -x` walked the current directory with `--one-file-system`. Both now behave as without a config.
 - The default `--time-format` showed the two-digit ISO week year, so a file modified on 30 December 2024 showed `25`. It now shows the calendar year.
@@ -53,6 +57,7 @@ This project adheres to [Semantic Versioning](http://semver.org/).
 
 ### Dependencies
 - Dropped `crossterm`, `filesize`, `dirs`, `same-file`, `chrono` (unmaintained, RUSTSEC-2026-0543), `config` and `ctrlc`; 77 crates in the build graph instead of about 130. TOML is read with `toml`, times are split into fields by `tz-rs` on every Unix, and the Ctrl-C handler uses `sigaction` or `SetConsoleCtrlHandler`. On Windows the config directory is now read from `%APPDATA%` directly.
+- Added `mimalloc` for the musl builds, which now need a C compiler for musl.
 
 ### Verification
 - The tree algorithms (child lists, pre-order, size totals, hard-link deduplication, `--prune`, `--dirs-only`, `--min-size`) have written specifications that `cargo test` checks for every tree of up to 6 entries at every root position. The walk is tested against the `ignore` crate's walker on handcrafted and randomly generated trees with ignore files.

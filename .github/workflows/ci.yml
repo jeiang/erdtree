@@ -57,7 +57,8 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/master' }}
       - run: cargo test --locked
 
-  # Release targets that no other job builds. Checking needs no linker or SDK.
+  # Release targets that no other job builds. Checking needs no linker or SDK, but the musl builds
+  # compile mimalloc; for aarch64 the compiler for glibc will do, since nothing is linked.
   cross:
     name: clippy (cross targets)
     runs-on: ubuntu-latest
@@ -65,8 +66,10 @@ jobs:
       TARGETS: >-
         aarch64-unknown-linux-gnu aarch64-unknown-linux-musl x86_64-unknown-linux-musl
         x86_64-apple-darwin i686-unknown-linux-gnu
+      CC_aarch64_unknown_linux_musl: aarch64-linux-gnu-gcc
     steps:
       - uses: actions/checkout@v7
+      - run: sudo apt-get update && sudo apt-get install -y musl-tools gcc-aarch64-linux-gnu libc6-dev-arm64-cross
       - run: |
           rustup toolchain install
           # shellcheck disable=SC2086 # TARGETS is split on purpose

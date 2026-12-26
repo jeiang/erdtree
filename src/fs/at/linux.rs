@@ -60,18 +60,27 @@ pub struct Dirent<'a> {
 }
 
 /// Calls `f` with each entry of the first `len` bytes of `buf`, which `getdents` filled. A
-/// malformed record ends the walk over the buffer.
-pub fn for_each_dirent(buf: &[u8], len: usize, mut f: impl FnMut(Dirent<'_>)) {
+/// malformed record ends the walk over the buffer. Returns whether the directory is known to end
+/// there, so that another read would return nothing.
+///
+/// At the end, ext4, Btrfs and tmpfs (since Linux 6.14) give the last entry the largest 32- or
+/// 64-bit number as the position to go on from. On Btrfs, an entry that did not fit into `buf` can
+/// have that position too, so it only counts when there is room for another record.
+pub fn for_each_dirent(buf: &[u8], len: usize, mut f: impl FnMut(Dirent<'_>)) -> bool {
     // struct linux_dirent64 { u64 d_ino; i64 d_off; u16 d_reclen; u8 d_type; char d_name[]; }
     const NAME: usize = 19;
+    // A name of 255 bytes and its NUL, padded.
+    const LONGEST: usize = (NAME + 256).next_multiple_of(8);
 
+    let has_room = buf.len().saturating_sub(len) >= LONGEST;
     let buf = &buf[..len.min(buf.len())];
     let mut at = 0;
+    let mut next = 0;
 
     while let Some(head) = buf.get(at..at + NAME) {
         let reclen = usize::from(u16::from_ne_bytes([head[16], head[17]]));
         let Some(record) = buf.get(at..at + reclen).filter(|_| reclen > NAME) else {
-            return;
+            return false;
         };
 
         let field = &record[NAME..];
@@ -85,8 +94,13 @@ pub fn for_each_dirent(buf: &[u8], len: usize, mut f: impl FnMut(Dirent<'_>)) {
             name,
         });
 
+        next = i64::from_ne_bytes([
+            head[8], head[9], head[10], head[11], head[12], head[13], head[14], head[15],
+        ]);
         at += reclen;
     }
+
+    has_room && (next == i64::from(i32::MAX) || next == i64::MAX)
 }
 
 /// The layout of `struct statx_timestamp`.
@@ -327,9 +341,13 @@ mod test {
             if n == 0 {
                 break;
             }
-            for_each_dirent(&buf, n, |entry| {
+            let ended = for_each_dirent(&buf, n, |entry| {
                 got.insert((entry.name.to_vec(), entry.kind));
             });
+            if ended {
+                assert_eq!(getdents(fd.as_raw_fd(), &mut buf).unwrap(), 0);
+                break;
+            }
         }
 
         got.retain(|(name, _)| name != b"." && name != b"..");
