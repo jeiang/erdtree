@@ -32,6 +32,8 @@ This project adheres to [Semantic Versioning](http://semver.org/).
 - The legacy `.erdtreerc` config file (deprecated since 3.x) and `$ERDTREE_CONFIG_PATH` are no longer read; an existing `.erdtreerc` is silently ignored. Move its options to `.erdtree.toml`.
 
 ### Bug Fixes
+- An ignore file with 3,000 or more lines with wildcards could take gigabytes of memory in every thread, and one with about 12,000 was left out. Files with up to 20,000 such lines now apply, with little memory: 10,000 of them on 20,000 files take 0.2 s and 92 MB.
+- A line of an ignore file with groups (`{a,b}`) nested very deeply switched off the whole file, and with thousands of levels it crashed `erd`. A line with more than 80 groups is now skipped, and the others apply.
 - `--disk-usage line` and `word` never finished on a symlink to a FIFO without a writer, or to a device without an end such as `/dev/zero`. Of symlinks only those to regular files are read now; the others show `-`.
 - With a config file, an option value or a directory that starts with `-` lost its meaning: `--pattern=-a` failed with `unexpected argument '-a'`, and `erd -- -x` walked the current directory with `--one-file-system`. Both now behave as without a config.
 - The default `--time-format` showed the two-digit ISO week year, so a file modified on 30 December 2024 showed `25`. It now shows the calendar year.
