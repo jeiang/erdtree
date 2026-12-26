@@ -37,7 +37,8 @@ fn xdg_global_gitignore_applies() {
     let erd = Erd::new();
     let ignore = erd.home().join("xdg/git/ignore");
     fs::create_dir_all(ignore.parent().unwrap()).unwrap();
-    fs::write(ignore, "*.txt\n").unwrap();
+    // It starts at the root of the repository, wherever `erd` runs.
+    fs::write(ignore, "/a.txt\n").unwrap();
     let out = listing(erd, &root);
     assert!(!out.contains("a.txt"), "{out}");
     assert!(out.contains("b.md"), "{out}");

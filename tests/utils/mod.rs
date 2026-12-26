@@ -14,7 +14,7 @@ use tempfile::TempDir;
 
 /// An `erd` run isolated from the machine running the tests: `HOME`, `XDG_CONFIG_HOME`,
 /// `APPDATA` and `USERPROFILE` point into an empty directory of its own, and git's global and
-/// system config files are empty. The `ignore` crate looks for the global gitignore through
+/// system config files are empty. `erd` looks for the global gitignore through
 /// `GIT_CONFIG_GLOBAL`, `$HOME/.gitconfig`, `$XDG_CONFIG_HOME/git/config`, `GIT_CONFIG_SYSTEM`
 /// and finally `$XDG_CONFIG_HOME/git/ignore`, so none of the user's applies; tests may write
 /// their own below [`Erd::home`]. `NO_COLOR` and `LS_COLORS` are unset unless given to

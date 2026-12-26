@@ -31,7 +31,7 @@ Pitfalls:
 | Path | Purpose |
 |---|---|
 | `src/context/` | CLI args, config discovery/merge, platform options, `error.rs` |
-| `src/walk/` | Parallel walker, directory listings per platform (`listing/`) and ignore rules (`rules.rs`) |
+| `src/walk/` | Parallel walker, directory listings per platform (`listing/`), ignore rules (`rules.rs`) and their globs (`glob.rs`) |
 | `src/tree/` | Columns, assembly, `topo.rs` algorithms, `node/`, `error.rs` |
 | `src/disk_usage/` | Size metrics (`file_size/`) and units |
 | `src/render/` | Row order per layout, row writer, prefix cursor, long view, escape-preserving truncation |
@@ -95,7 +95,7 @@ nix build                       # crane release build (result/bin/erd); `nix run
 
 ## Testing & QA
 
-- Standard `#[test]` harness. No `assert_cmd` or snapshot crate. Dev deps: `indoc`, `strip-ansi-escapes`, `tempfile`.
+- Standard `#[test]` harness. No `assert_cmd` or snapshot crate. Dev deps: `ignore` (what the walk and the globs are tested against), `indoc`, `strip-ansi-escapes`, `tempfile`.
 - Integration tests run the test build of `erd` (`CARGO_BIN_EXE_erd`) through the one harness, the `tests/utils/mod.rs::Erd` builder. Every run is isolated from the machine: `HOME`, `USERPROFILE`, `XDG_CONFIG_HOME` and `APPDATA` point into a temporary home of its own (`Erd::home`), git's global and system config are empty files, and `NO_COLOR`, `LS_COLORS` and `ERDTREE_TOML_PATH` are unset unless set with `.env(..)`. Arguments start with `--threads 1` (`.threads(n)`), plus `--disk-usage logical --sort name --no-config` unless `.config(toml)` (a config file through `ERDTREE_TOML_PATH`) or `.discover_config()` (config discovery in the isolated home) is used. `.ok()` requires success and `.fails(code)` requires exit `code` with empty stdout and returns stderr; a `Run` gives `stdout()` (ANSI stripped, `/` separators on Windows), `trimmed()`, `raw()` (escape sequences kept), `stderr()` and `code()`. Shorthands: `run_cmd(&[...])` is the trimmed stripped stdout of a successful run, `run_cmd_untrimmed` keeps surrounding whitespace. Assert the full rendered tree against an `indoc!` string.
 - Unit tests sit beside the code, for example `src/context/config/test.rs`, `src/fs/permissions/test.rs` (Unix), `src/disk_usage/file_size/line_count.rs`.
 - Run one test:

@@ -2,8 +2,8 @@
 //! `--exclude` and `--no-git` globs, and the entry filter of `--include`, `--pattern` and
 //! `--file-type`. All globs are rooted at the canonical root.
 
+use super::glob::{self, Globs, Subject, Syntax};
 use crate::{context::file, fs::stat::Kind};
-use ignore::overrides::{Override, OverrideBuilder};
 use regex::Regex;
 use std::{borrow::Borrow, path::Path};
 
@@ -11,7 +11,7 @@ use std::{borrow::Borrow, path::Path};
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("{0}")]
-    Glob(#[from] ignore::Error),
+    Glob(#[from] glob::Error),
 
     #[error("{0}")]
     Regex(#[from] regex::Error),
@@ -38,7 +38,7 @@ pub enum Hidden {
     Hide,
     /// `--include` without `--hidden`: skipped unless they match the `--include` globs. The ignore
     /// rules cannot make such exceptions, so the [`EntryFilter`] skips them instead.
-    HideExcept(Override),
+    HideExcept(Globs),
 }
 
 impl Hidden {
@@ -52,13 +52,13 @@ impl Hidden {
             return Ok(Self::Hide);
         }
 
-        let mut builder = OverrideBuilder::new(root);
+        let mut globs = Globs::new(root, Syntax::default());
 
         for glob in include {
-            builder.add(glob.trim_start_matches('!'))?;
+            globs.add(glob.trim_start_matches('!'))?;
         }
 
-        Ok(Self::HideExcept(builder.build()?))
+        Ok(Self::HideExcept(globs))
     }
 
     pub const fn hidden_by_rules(&self) -> bool {
@@ -66,27 +66,27 @@ impl Hidden {
     }
 }
 
-/// The overrides of the ignore rules: `--no-git` skips `.git`, and each `--exclude` glob skips
-/// what it matches.
-pub fn exclusions(root: &Path, no_git: bool, exclude: &[String]) -> Result<Override, Error> {
-    let mut builder = OverrideBuilder::new(root);
+/// The globs of what to skip whatever the ignore files say: `.git` with `--no-git`, and those of
+/// `--exclude`.
+pub fn exclusions(root: &Path, no_git: bool, exclude: &[String]) -> Result<Globs, Error> {
+    let mut globs = Globs::new(root, Syntax::default());
 
     if no_git {
-        builder.add("!.git")?;
+        globs.add("!.git")?;
     }
 
     for glob in exclude {
-        builder.add(&format!("!{}", glob.trim_start_matches('!')))?;
+        globs.add(&format!("!{}", glob.trim_start_matches('!')))?;
     }
 
-    Ok(builder.build()?)
+    Ok(globs)
 }
 
 /// What `--pattern` matches: a regular expression against entry names, or a glob (rooted at
 /// the root, optionally negated with a leading `!`) against entry paths.
 pub enum Pattern {
     Regex(Regex),
-    Glob { ovr: Override, negated: bool },
+    Glob { globs: Globs, negated: bool },
 }
 
 impl Pattern {
@@ -97,20 +97,17 @@ impl Pattern {
             return Ok(Self::Regex(Regex::new(pattern)?));
         }
 
-        let mut builder = OverrideBuilder::new(root);
-
-        if iglob {
-            builder.case_insensitive(true)?;
-        }
+        let syntax = Syntax {
+            ignore_case: iglob,
+            ..Syntax::default()
+        };
+        let mut globs = Globs::new(root, syntax);
 
         let trim = pattern.trim_start();
         let negated = trim.starts_with('!');
-        builder.add(trim.trim_start_matches('!'))?;
+        globs.add(trim.trim_start_matches('!'))?;
 
-        Ok(Self::Glob {
-            ovr: builder.build()?,
-            negated,
-        })
+        Ok(Self::Glob { globs, negated })
     }
 
     /// Does the entry itself match: its name for a regex, its path for a glob?
@@ -120,9 +117,7 @@ impl Pattern {
                 let name = entry.path.file_name().unwrap_or(entry.path.as_os_str());
                 re.is_match(&name.to_string_lossy())
             },
-            Self::Glob { ovr, negated } => {
-                ovr.matched(entry.path, false).is_whitelist() != *negated
-            },
+            Self::Glob { globs, negated } => matches(globs, entry.path, false) != *negated,
         }
     }
 
@@ -136,17 +131,22 @@ impl Pattern {
             Self::Regex(re) => {
                 below_root.any(|c| re.is_match(c.as_os_str().to_string_lossy().borrow()))
             },
-            Self::Glob { ovr, negated } => {
-                below_root.any(|c| ovr.matched(c, false).is_whitelist()) != *negated
+            Self::Glob { globs, negated } => {
+                below_root.any(|c| matches(globs, c.as_ref(), false)) != *negated
             },
         }
     }
 }
 
+/// Whether any of `globs` matches the entry at `path`.
+fn matches(globs: &Globs, path: &Path, is_dir: bool) -> bool {
+    globs.verdict(&Subject::new(path, is_dir)).is_some()
+}
+
 /// Decides which walked entries are kept.
 pub struct EntryFilter {
     /// With [`Hidden::HideExcept`]: the `--include` globs, which hidden entries must match.
-    include: Option<Override>,
+    include: Option<Globs>,
     /// `--pattern` and `--file-type`.
     pattern: Option<(Pattern, file::Type)>,
 }
@@ -178,7 +178,7 @@ impl EntryFilter {
 
         if let Some(include) = &self.include
             && entry.hidden
-            && !include.matched(entry.path, kind.is_dir()).is_whitelist()
+            && !matches(include, entry.path, kind.is_dir())
         {
             return false;
         }

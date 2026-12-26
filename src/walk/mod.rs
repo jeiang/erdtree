@@ -2,8 +2,8 @@
 //! entry to its own [`Sink`], so no per-entry synchronization occurs. Directories are distributed
 //! with per-worker LIFO stacks and a shared queue that is only used when another worker is idle.
 //!
-//! Entry selection matches [`ignore::WalkParallel`] with the options of `erd`: the same ignore
-//! rules ([`rules`]), hidden-file handling, `--exclude`/`--no-git` overrides, entry filter,
+//! Entry selection matches the walker of the `ignore` crate with the options of `erd`: the same
+//! ignore rules ([`rules`]), hidden-file handling, `--exclude`/`--no-git` overrides, entry filter,
 //! depth limit, same-file-system check and symlink loop detection. Entries whose metadata cannot
 //! be read are dropped, and so are their contents.
 //!
@@ -39,9 +39,11 @@ mod adaptive;
 mod fds;
 /// Hidden entries, `--exclude`, `--no-git` and the entry filter.
 pub mod filter;
+/// Gitignore-style globs.
+mod glob;
 /// The entries of one directory, and how each platform lists them.
 mod listing;
-/// Ignore rules per directory, adapted from the `ignore` crate.
+/// Ignore rules per directory.
 pub mod rules;
 
 use filter::EntryFilter;
@@ -1203,8 +1205,7 @@ where
 
 #[cfg(test)]
 mod test {
-    use super::*;
-    use ignore::overrides::Override;
+    use super::{glob::Globs, *};
     use std::collections::BTreeSet;
 
     /// Keeps what the walk reports, so runs can be compared.
@@ -1264,7 +1265,7 @@ mod test {
     fn walker(root: &Path, threads: usize, tuning: Tuning) -> Walker {
         Walker {
             root: root.to_path_buf(),
-            rules: Rules::root(rules::Options::new(true, true), Override::empty(), None),
+            rules: Rules::root(rules::Options::new(true, true), Globs::default()),
             follow_links: false,
             same_file_system: false,
             max_depth: None,
