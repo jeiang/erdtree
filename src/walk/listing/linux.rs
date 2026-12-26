@@ -79,7 +79,7 @@ impl Lister {
             }
 
             let mut full = false;
-            at::for_each_dirent(buf, n, |entry| {
+            let ended = at::for_each_dirent(buf, n, |entry| {
                 // `.` and `..`, and entries removed from the directory (inode 0), are not listed
                 // by `readdir`.
                 if full || entry.ino == 0 || matches!(entry.name, b"." | b".." | b"") {
@@ -93,7 +93,7 @@ impl Lister {
                 full = !listing.push(entry.name, entry.ino, entry.kind);
             });
 
-            if full {
+            if full || ended {
                 break 'read;
             }
             if listing.len() >= part {
