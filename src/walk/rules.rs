@@ -1,32 +1,24 @@
-//! Per-directory ignore rules, adapted from `dir.rs` of the [`ignore`] crate (0.4.33, by Andrew
+//! Per-directory ignore rules, adapted from `dir.rs` of the `ignore` crate (0.4.33, by Andrew
 //! Gallant, dual-licensed Unlicense OR MIT), so that the custom walker in [`super`] applies the
-//! exact `.gitignore`, `.ignore`, `.git/info/exclude`, global gitignore, override and hidden-file
-//! precedence of [`ignore::WalkParallel`]. The rules are a persistent linked list: each directory
-//! points at the rules of its parent, so workers share them without locks.
+//! `.gitignore`, `.ignore`, `.git/info/exclude`, global gitignore, `--exclude` and hidden-file
+//! precedence of that crate's walker. Each directory lists all ignore files that apply to its
+//! entries, and one without its own shares the rules of its parent.
 //!
-//! Differences from upstream: the type matcher, explicit ignore files and custom ignore file names
-//! are dropped (`erd` never sets them), and errors while reading ignore files are dropped, keeping
-//! the rules read before them. An ignore file with many wildcards becomes several `Gitignore`s
-//! ([`Matcher`]). Matching only answers "ignored" or "not ignored".
+//! What cannot be read of an ignore file is left out, and so are lines that do not parse.
 
+use super::glob::{Globs, Subject, Syntax};
 use crate::fs::stat::{Kind, Stat};
-use ignore::{
-    Match,
-    gitignore::{Gitignore, GitignoreBuilder, gitconfig_excludes_path},
-    overrides::Override,
-};
 use std::{
+    env,
     ffi::OsStr,
-    fs::File,
-    io::{self, BufRead},
-    mem,
+    fs::{self, File},
+    io::{self, BufRead, Read},
     path::{Path, PathBuf},
     sync::{Arc, OnceLock},
 };
 
-/// Which kinds of rules apply. Of the options `erd` passes to [`ignore::WalkBuilder`], only
-/// these vary: `.ignore` files, the ignore files of the root's ancestors and
-/// `.git/info/exclude` always apply, and git rules only inside a git (or jj) repository.
+/// Which kinds of rules apply. `.ignore` files, the ignore files of the root's ancestors and
+/// `.git/info/exclude` always do, and git rules only inside a git (or jj) repository.
 #[derive(Clone, Copy, Debug)]
 pub struct Options {
     /// Skip hidden entries unless a rule whitelists them.
@@ -36,8 +28,6 @@ pub struct Options {
 }
 
 impl Options {
-    /// The defaults of [`ignore::WalkBuilder`] with `git_ignore` and `git_global` set to
-    /// `respect_ignore`, as `erd` sets them; `ignore` and `git_exclude` stay on.
     pub const fn new(hidden: bool, respect_ignore: bool) -> Self {
         Self {
             hidden,
@@ -55,7 +45,7 @@ pub type Ident = (u64, u64);
 /// it is always `None`.
 pub type OpenDir = Option<i32>;
 
-/// Ignore rules for one directory and, through `parent`, all of its ancestors.
+/// Ignore rules for the entries of one directory.
 #[derive(Clone, Debug)]
 pub struct Rules {
     inner: Arc<Inner>,
@@ -64,25 +54,11 @@ pub struct Rules {
 /// What every directory of one walk shares.
 #[derive(Debug)]
 struct Common {
-    overrides: Override,
-    /// Git's global gitignore, read when a repository is first seen: building it compiles a
-    /// regular expression, which a walk outside any repository never needs.
-    git_global: OnceLock<Matcher>,
-    /// Anchors the global gitignore; without it the global gitignore is not used.
-    cwd: Option<PathBuf>,
-}
-
-impl Common {
-    fn git_global(&self, opts: Options) -> &Matcher {
-        self.git_global.get_or_init(|| match &self.cwd {
-            Some(cwd) if opts.respect_ignore => gitconfig_excludes_path()
-                .filter(|path| path.is_file())
-                .map_or_else(Matcher::default, |path| {
-                    Matcher::read(cwd, || File::open(path))
-                }),
-            _ => Matcher::default(),
-        })
-    }
+    opts: Options,
+    /// Entries that match any of these globs are ignored.
+    exclusions: Globs,
+    /// The text of git's global gitignore, read when a repository is first seen.
+    global_gitignore: OnceLock<Vec<u8>>,
 }
 
 #[derive(Debug)]
@@ -94,35 +70,18 @@ struct Inner {
     /// Device and inode of `dir`, for symlink loop detection; `None` if unknown.
     #[cfg(fd_walk)]
     ident: Option<Ident>,
+    /// The rules of the parent directory, for the loop check.
     parent: Option<Arc<Self>>,
-    is_absolute_parent: bool,
-    ignore_matcher: Matcher,
-    git_ignore_matcher: Matcher,
-    git_exclude_matcher: Matcher,
-    /// Whether this directory contains `.git` (or `.jj`).
-    has_git: bool,
-    /// Whether this directory or an ancestor contains `.git` (or `.jj`).
-    any_git: bool,
-    /// Whether the `.ignore` matcher of this directory or an ancestor is non-empty.
-    any_ignore: bool,
-    /// Whether a gitignore or exclude matcher of this directory or an ancestor is non-empty.
-    /// When neither this nor `any_ignore` is set (and there is no global gitignore to apply),
-    /// no ignore file can decide, so matching skips the walk up the ancestors.
-    any_git_matcher: bool,
-    opts: Options,
-}
-
-impl Inner {
-    /// Sets the derived flags from this directory's own matchers and its parent.
-    fn derive(mut self) -> Self {
-        let parent = self.parent.as_deref();
-        self.any_git = self.has_git || parent.is_some_and(|p| p.any_git);
-        self.any_ignore = !self.ignore_matcher.is_empty() || parent.is_some_and(|p| p.any_ignore);
-        self.any_git_matcher = !self.git_ignore_matcher.is_empty()
-            || !self.git_exclude_matcher.is_empty()
-            || parent.is_some_and(|p| p.any_git_matcher);
-        self
-    }
+    /// Whether this directory is above the root.
+    is_ancestor: bool,
+    /// The `.ignore` files of this directory and of those above it, the nearest first.
+    ignore_files: Vec<Arc<Globs>>,
+    /// Git's files, which apply after the `.ignore` files: the `.gitignore` files from this
+    /// directory up to the root of its repository, the repository's `info/exclude` and the global
+    /// gitignore.
+    git_files: Vec<Arc<Globs>>,
+    /// Whether this directory or one above it contains `.git` (or `.jj`).
+    in_repository: bool,
 }
 
 /// Which ignore-relevant names a directory listing contains, so that ignore files are only
@@ -163,30 +122,24 @@ impl Found {
 }
 
 impl Rules {
-    /// The rules before any directory is added. `cwd` anchors the global gitignore; without it
-    /// the global gitignore is not used.
-    pub fn root(opts: Options, overrides: Override, cwd: Option<PathBuf>) -> Self {
+    /// The rules before any directory is added.
+    pub fn root(opts: Options, exclusions: Globs) -> Self {
         Self {
             inner: Arc::new(Inner {
                 common: Arc::new(Common {
-                    overrides,
-                    git_global: OnceLock::new(),
-                    cwd,
+                    opts,
+                    exclusions,
+                    global_gitignore: OnceLock::new(),
                 }),
                 #[cfg(not(fd_walk))]
                 dir: PathBuf::new(),
                 #[cfg(fd_walk)]
                 ident: None,
                 parent: None,
-                is_absolute_parent: true,
-                ignore_matcher: Matcher::default(),
-                git_ignore_matcher: Matcher::default(),
-                git_exclude_matcher: Matcher::default(),
-                has_git: false,
-                any_git: false,
-                any_ignore: false,
-                any_git_matcher: false,
-                opts,
+                is_ancestor: true,
+                ignore_files: vec![],
+                git_files: vec![],
+                in_repository: false,
             }),
         }
     }
@@ -194,31 +147,18 @@ impl Rules {
     /// Adds the rules of every ancestor of `root`, the directory the walk starts at (canonical,
     /// as `erd` gives it, so that ancestors are the real ones). Only valid on [`Rules::root`].
     pub fn add_parents(&self, root: &Path) -> Self {
-        let opts = self.inner.opts;
         let parents: Vec<&Path> = root.ancestors().skip(1).collect();
 
-        let mut rules = self.clone();
-        for parent in parents.into_iter().rev() {
-            let mut inner = rules.child_inner(parent, Found::ALL, None, None);
-            inner.is_absolute_parent = true;
-            // `child_inner` already looked for `.git` and `.jj`. As upstream does, an ancestor
-            // of the root only counts as a repository when `.gitignore` files are read, though
-            // walked directories count either way.
-            inner.has_git = opts.respect_ignore && inner.has_git;
-
-            rules = Self {
-                inner: Arc::new(inner.derive()),
-            };
-        }
-
-        rules
+        parents.iter().rev().fold(self.clone(), |rules, parent| {
+            rules.child(parent, Found::ALL, None, None, true)
+        })
     }
 
     /// The rules of child directory `dir`, given which ignore files its listing contains (with
-    /// [`Found::ALL`] they are probed on disk). A directory without ignore files shares the
+    /// [`Found::ALL`] they are probed on disk). A directory whose files add nothing shares the
     /// rules of its parent, unless `own_rules` asks for rules of its own (symlink loop detection
-    /// lists the walked directories) or the parent is an ancestor of the root. The metadata
-    /// `stat` identifies the directory for loop detection; `fd` is its open descriptor.
+    /// lists the walked directories). The metadata `stat` identifies the directory for loop
+    /// detection; `fd` is its open descriptor.
     pub fn add_child(
         &self,
         dir: &Path,
@@ -227,166 +167,119 @@ impl Rules {
         stat: Option<&Stat>,
         fd: OpenDir,
     ) -> Self {
-        let no_files =
-            !found.has_ignore && !found.has_git_ignore && !found.has_git_dir && !found.has_jj_dir;
+        let adds_rules = found.has_ignore
+            || found.has_git_dir
+            || found.has_jj_dir
+            || found.has_git_ignore && self.inner.in_repository;
 
-        if no_files && !own_rules && !self.inner.is_absolute_parent {
-            return self.clone();
-        }
-
-        Self {
-            inner: Arc::new(self.child_inner(dir, found, stat, fd).derive()),
+        if adds_rules || own_rules {
+            self.child(dir, found, stat, fd, false)
+        } else {
+            self.clone()
         }
     }
 
-    fn child_inner(&self, dir: &Path, found: Found, stat: Option<&Stat>, fd: OpenDir) -> Inner {
+    fn child(
+        &self,
+        dir: &Path,
+        found: Found,
+        stat: Option<&Stat>,
+        fd: OpenDir,
+        is_ancestor: bool,
+    ) -> Self {
         // Loops are found by path elsewhere.
         #[cfg(not(fd_walk))]
         let _ = stat;
 
-        let opts = self.inner.opts;
+        let outer = &*self.inner;
+        let respect_ignore = outer.common.opts.respect_ignore;
 
-        let git_type = if found.has_git_dir {
+        let git = if found.has_git_dir {
             kind_in(dir, fd, ".git")
         } else {
             None
         };
-        let has_jj = found.has_jj_dir && kind_in(dir, fd, ".jj").is_some();
-        let has_git = git_type.is_some() || has_jj;
+        // As in the `ignore` crate, a directory above the root only counts as a repository when
+        // `.gitignore` files are read, though walked directories count either way.
+        let has_git = (respect_ignore || !is_ancestor)
+            && (git.is_some() || found.has_jj_dir && kind_in(dir, fd, ".jj").is_some());
+        let in_repository = has_git || outer.in_repository;
 
-        let ignore_matcher = if found.has_ignore {
-            Matcher::read(dir, || open_in(dir, fd, ".ignore"))
-        } else {
-            Matcher::default()
-        };
+        let mut ignore_files = vec![];
+        if found.has_ignore {
+            ignore_files.extend(read(dir, || open_in(dir, fd, ".ignore")));
+        }
+        ignore_files.extend_from_slice(&outer.ignore_files);
 
-        let git_ignore_matcher = if opts.respect_ignore && found.has_git_ignore {
-            Matcher::read(dir, || open_in(dir, fd, ".gitignore"))
-        } else {
-            Matcher::default()
-        };
-
-        let git_exclude_matcher = if found.has_git_dir {
-            if git_type.is_some_and(Kind::is_file) {
-                resolve_git_commondir(dir, fd).map_or_else(Matcher::default, |git_dir| {
-                    Matcher::read(dir, || File::open(git_dir.join("info/exclude")))
-                })
-            } else {
-                Matcher::read(dir, || open_in(dir, fd, ".git/info/exclude"))
+        let mut git_files = vec![];
+        if found.has_git_ignore && in_repository && respect_ignore {
+            git_files.extend(read(dir, || open_in(dir, fd, ".gitignore")));
+        }
+        if has_git {
+            git_files.extend(git.and_then(|git| {
+                if git.is_file() {
+                    let git_dir = resolve_git_commondir(dir, fd)?;
+                    read(dir, || File::open(git_dir.join("info/exclude")))
+                } else {
+                    read(dir, || open_in(dir, fd, ".git/info/exclude"))
+                }
+            }));
+            if respect_ignore {
+                let text = outer.common.global_gitignore.get_or_init(|| {
+                    global_gitignore()
+                        .and_then(|path| fs::read(path).ok())
+                        .unwrap_or_default()
+                });
+                git_files.extend(read(dir, || Ok(text.as_slice())));
             }
         } else {
-            Matcher::default()
-        };
+            git_files.extend_from_slice(&outer.git_files);
+        }
 
-        Inner {
-            common: Arc::clone(&self.inner.common),
-            #[cfg(not(fd_walk))]
-            dir: dir.to_path_buf(),
-            #[cfg(fd_walk)]
-            ident: stat.map(|stat| (stat.dev, stat.ino)),
-            parent: Some(Arc::clone(&self.inner)),
-            is_absolute_parent: false,
-            ignore_matcher,
-            git_ignore_matcher,
-            git_exclude_matcher,
-            has_git,
-            any_git: false,
-            any_ignore: false,
-            any_git_matcher: false,
-            opts,
+        Self {
+            inner: Arc::new(Inner {
+                common: Arc::clone(&outer.common),
+                #[cfg(not(fd_walk))]
+                dir: dir.to_path_buf(),
+                #[cfg(fd_walk)]
+                ident: stat.map(|stat| (stat.dev, stat.ino)),
+                parent: Some(Arc::clone(&self.inner)),
+                is_ancestor,
+                ignore_files,
+                git_files,
+                in_repository,
+            }),
         }
     }
 
     /// Whether the entry at `path`, a child of the directory these rules belong to, is skipped.
     /// `is_hidden` is only called when no rule decides.
     pub fn is_ignored(&self, path: &Path, is_dir: bool, is_hidden: impl FnOnce() -> bool) -> bool {
-        let m = self.matched(path, is_dir);
+        let Inner {
+            common,
+            ignore_files,
+            git_files,
+            ..
+        } = &*self.inner;
 
-        if m.is_none() {
-            return self.inner.opts.hidden && is_hidden();
-        }
+        if !(common.exclusions.is_empty() && ignore_files.is_empty() && git_files.is_empty()) {
+            let entry = Subject::new(path, is_dir);
 
-        m.is_ignore()
-    }
+            if common.exclusions.verdict(&entry).is_some() {
+                return true;
+            }
 
-    fn matched(&self, path: &Path, is_dir: bool) -> Match<()> {
-        let path = strip_prefix("./", path).unwrap_or(path);
-
-        if !self.inner.common.overrides.is_empty() {
-            let m = self
-                .inner
-                .common
-                .overrides
-                .matched(path, is_dir)
-                .map(|_| ());
-            if !m.is_none() {
-                return m;
+            let mut files = ignore_files.iter().chain(git_files);
+            if let Some(is_ignored) = files.find_map(|globs| globs.verdict(&entry)) {
+                return is_ignored;
             }
         }
 
-        let opts = self.inner.opts;
-
-        // With every matcher that can apply empty, `matched_ignore` is `Match::None`. Git
-        // matchers only apply inside a repository.
-        if self.inner.any_ignore
-            || self.inner.any_git
-                && (self.inner.any_git_matcher || !self.inner.common.git_global(opts).is_empty())
-        {
-            let m = self.matched_ignore(path, is_dir);
-            if m.is_ignore() || m.is_whitelist() {
-                return m;
-            }
-        }
-
-        Match::None
+        common.opts.hidden && is_hidden()
     }
 
     fn parents(&self) -> impl Iterator<Item = &Inner> {
         std::iter::successors(Some(self.inner.as_ref()), |inner| inner.parent.as_deref())
-    }
-
-    fn matched_ignore(&self, path: &Path, is_dir: bool) -> Match<()> {
-        let mut m_ignore = Match::None;
-        let mut m_gi = Match::None;
-        let mut m_gi_exclude = Match::None;
-
-        let any_git = self.inner.any_git;
-        let mut saw_git = false;
-
-        let mut visit = |ig: &Inner, path: &Path| {
-            if m_ignore.is_none() {
-                m_ignore = ig.ignore_matcher.matched(path, is_dir);
-            }
-            if any_git && !saw_git && m_gi.is_none() {
-                m_gi = ig.git_ignore_matcher.matched(path, is_dir);
-            }
-            if any_git && !saw_git && m_gi_exclude.is_none() {
-                m_gi_exclude = ig.git_exclude_matcher.matched(path, is_dir);
-            }
-            saw_git = saw_git || ig.has_git;
-        };
-
-        for ig in self.parents().take_while(|ig| !ig.is_absolute_parent) {
-            visit(ig, path);
-        }
-
-        // Upstream matches the ancestors of the root against `path` rewritten relative to the
-        // topmost walked directory and joined onto the canonical root. The walk starts at the
-        // canonical root, so the rewrite gives `path` back.
-        for ig in self.parents().skip_while(|ig| !ig.is_absolute_parent) {
-            visit(ig, path);
-        }
-
-        let m_global = if any_git {
-            self.inner
-                .common
-                .git_global(self.inner.opts)
-                .matched(path, is_dir)
-        } else {
-            Match::None
-        };
-
-        m_ignore.or(m_gi).or(m_gi_exclude).or(m_global)
     }
 
     /// Whether the directory `target`, the target of the followed symlink at `path`, is the
@@ -394,7 +287,7 @@ impl Rules {
     /// the root). The descriptor-based walk compares device and inode numbers, so it works at any
     /// depth; elsewhere the directories are opened by path.
     pub fn is_loop(&self, path: &Path, target: &Stat) -> bool {
-        let mut walked = self.parents().take_while(|ig| !ig.is_absolute_parent);
+        let mut walked = self.parents().take_while(|ig| !ig.is_ancestor);
 
         #[cfg(fd_walk)]
         {
@@ -454,83 +347,66 @@ fn kind_in(dir: &Path, fd: OpenDir, name: &str) -> Option<Kind> {
         .map(|md| Kind::from(md.file_type()))
 }
 
-/// Lines with more `{` than this are skipped: `regex` refuses some patterns with groups nested 82
-/// deep, and `globset` overflows the stack at a few thousand, since it calls itself for each.
-const MAX_GROUPS: usize = 80;
+/// The rules for what is below `dir` from the ignore file that `open` opens, if it has any.
+fn read<R: Read>(dir: &Path, open: impl FnOnce() -> io::Result<R>) -> Option<Arc<Globs>> {
+    let mut text = vec![];
+    let _ = open().ok()?.read_to_end(&mut text);
+    let text = String::from_utf8_lossy(&text);
 
-/// How many lines with wildcards share a matcher. The memory that `globset` takes for them can grow
-/// with the square of their number: 3000 lines took gigabytes in each thread.
-const RUN: usize = 100;
-
-/// A file with more matchers than this is not applied. Together they take up to 5 KB for each line
-/// and thread.
-const MAX_RUNS: usize = 200;
-
-/// The rules of one ignore file, in runs of its lines; most files are a single run.
-#[derive(Debug, Default)]
-struct Matcher(Vec<Gitignore>);
-
-impl Matcher {
-    /// The rules for files below `dir` from the file `open` opens, if it exists. Like
-    /// [`GitignoreBuilder::add`], it yields whatever rules were read before an I/O or syntax error.
-    fn read(dir: &Path, open: impl FnOnce() -> io::Result<File>) -> Self {
-        let Ok(file) = open() else {
-            return Self::default();
-        };
-        let mut runs = vec![];
-        let mut run = GitignoreBuilder::new(dir);
-        let mut wildcards = 0;
-
-        for (i, line) in io::BufReader::new(file).lines().enumerate() {
-            let Ok(line) = line else {
-                break;
-            };
-
-            // Match Git's handling of files that begin with the Unicode BOM.
-            let line = if i == 0 {
-                line.trim_start_matches('\u{feff}')
-            } else {
-                &line
-            };
-
-            if line.contains(['*', '?', '[', '{']) {
-                if line.matches('{').count() > MAX_GROUPS {
-                    continue;
-                }
-                if wildcards == RUN {
-                    runs.push(mem::replace(&mut run, GitignoreBuilder::new(dir)));
-                    if runs.len() == MAX_RUNS {
-                        return Self::default();
-                    }
-                    wildcards = 0;
-                }
-                wildcards += 1;
-            }
-
-            let _ = run.add_line(None, line);
-        }
-        runs.push(run);
-
-        Self(
-            runs.iter()
-                .filter_map(|run| run.build().ok())
-                .filter(|run| !run.is_empty())
-                .collect(),
-        )
+    let syntax = Syntax {
+        unclosed_class: true,
+        ..Syntax::default()
+    };
+    let mut globs = Globs::new(dir, syntax);
+    // Git skips a byte order mark too.
+    for line in text.trim_start_matches('\u{feff}').lines() {
+        let _ = globs.add(line);
     }
 
-    const fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
+    (!globs.is_empty()).then(|| Arc::new(globs))
+}
 
-    /// What the last line that matches `path` says about it.
-    fn matched(&self, path: &Path, is_dir: bool) -> Match<()> {
-        self.0
-            .iter()
-            .rev()
-            .map(|run| run.matched(path, is_dir).map(|_| ()))
-            .find(|m| !m.is_none())
-            .unwrap_or(Match::None)
+/// Where git's global gitignore is: the `core.excludesFile` of the first git configuration that has
+/// one, or git's default.
+fn global_gitignore() -> Option<PathBuf> {
+    let var = |name| {
+        env::var_os(name)
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+    };
+    let home = env::home_dir();
+    let config_home =
+        var("XDG_CONFIG_HOME").or_else(|| home.as_ref().map(|home| home.join(".config")));
+
+    [
+        var("GIT_CONFIG_GLOBAL"),
+        home.as_ref().map(|home| home.join(".gitconfig")),
+        config_home.as_ref().map(|dir| dir.join("git/config")),
+        Some(var("GIT_CONFIG_SYSTEM").unwrap_or_else(|| "/etc/gitconfig".into())),
+    ]
+    .into_iter()
+    .flatten()
+    .filter_map(|path| fs::read(path).ok())
+    .find_map(|config| excludes_file(&String::from_utf8_lossy(&config), home.as_deref()))
+    .or_else(|| Some(config_home?.join("git/ignore")))
+}
+
+/// The first `excludesFile` in a git configuration.
+fn excludes_file(config: &str, home: Option<&Path>) -> Option<PathBuf> {
+    let value = config.lines().find_map(|line| {
+        let (key, value) = line.split_once('=')?;
+        key.trim()
+            .eq_ignore_ascii_case("excludesfile")
+            .then_some(value.trim())
+    })?;
+    let value = match value.strip_prefix('"') {
+        Some(quoted) => quoted.split('"').next()?,
+        None => value.split(['#', ';']).next()?.trim_end(),
+    };
+
+    match (value.strip_prefix("~/"), home) {
+        (Some(path), Some(home)) => Some(home.join(path)),
+        _ => (!value.is_empty()).then(|| value.into()),
     }
 }
 
@@ -550,24 +426,4 @@ fn resolve_git_commondir(dir: &Path, fd: OpenDir) -> Option<PathBuf> {
     } else {
         PathBuf::from(commondir_line)
     })
-}
-
-/// `path` without `prefix`, compared as bytes on Unix as upstream does.
-fn strip_prefix<'a, P: AsRef<Path> + ?Sized>(prefix: &'a P, path: &'a Path) -> Option<&'a Path> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::ffi::OsStrExt;
-
-        let prefix = prefix.as_ref().as_os_str().as_bytes();
-        let bytes = path.as_os_str().as_bytes();
-
-        bytes
-            .strip_prefix(prefix)
-            .map(|rest| Path::new(OsStr::from_bytes(rest)))
-    }
-
-    #[cfg(not(unix))]
-    {
-        path.strip_prefix(prefix).ok()
-    }
 }

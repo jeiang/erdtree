@@ -500,8 +500,7 @@ fn walker(ctx: &Context, root: &Path, probe: Probe) -> Result<Walker> {
         .transpose()?;
 
     let opts = rules::Options::new(hidden.hidden_by_rules(), !ctx.no_ignore);
-    let cwd = std::env::current_dir().ok();
-    let rules = rules::Rules::root(opts, exclusions, cwd);
+    let rules = rules::Rules::root(opts, exclusions);
     let filter = EntryFilter::new(hidden, pattern.map(|pattern| (pattern, ctx.file_type())));
 
     let threads = ctx.threads;
