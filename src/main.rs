@@ -40,6 +40,11 @@ mod sync;
 mod tree;
 mod walk;
 
+/// musl's allocator makes threads wait for each other.
+#[cfg(target_env = "musl")]
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 fn main() -> ExitCode {
     if let Err(e) = run() {
         // A closed stdout (e.g. `erd | head`) is not an error worth reporting.
@@ -64,6 +69,13 @@ fn main() -> ExitCode {
 fn run() -> Result<(), Box<dyn Error>> {
     #[cfg(target_os = "linux")]
     fs::at::reserve_open_files();
+
+    // With huge pages, mimalloc takes five times the memory and as much time.
+    // SAFETY: the call takes no pointers.
+    #[cfg(target_env = "musl")]
+    unsafe {
+        libc::prctl(libc::PR_SET_THP_DISABLE, 1, 0, 0, 0);
+    }
 
     // Color is only ever used on a terminal unless forced; parse `LS_COLORS` while clap works.
     let prefetched = (stdout().is_terminal()

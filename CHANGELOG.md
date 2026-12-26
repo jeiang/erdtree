@@ -18,6 +18,7 @@ This project adheres to [Semantic Versioning](http://semver.org/).
 - Release binaries are built with fat link-time optimization and stripped: 4.6 MB to 2.4 MB on macOS, 5.6 MB to 3.2 MB on Linux. They abort on a panic, after restoring the terminal.
 - Linux: with many threads, the walk no longer stops for milliseconds while the kernel enlarges its table of open files: 88,000 crate sources with `--threads 48` and a warm cache 20 ms to 14 ms.
 - Linux: on ext4, Btrfs and tmpfs, a directory is no longer read once more just to find its end: 20,000 small directories with a warm cache 26 ms to 23 ms, 84,000 crate sources 24 ms to 22 ms.
+- The musl builds use the mimalloc allocator, since threads wait for each other in that of musl: 84,000 crate sources with 8 threads and a warm cache 33 ms to 23 ms, 20,000 small directories 30 ms to 24 ms.
 
 ### Changed
 - An inode reached more than once (hard links, or a directory reached again through `--follow`) now always counts towards the directory of the entry not reached through a symlink, then of the entry with the least path. Before, the directory that got the size depended on the order in which directories were read. Totals are unchanged.
@@ -56,6 +57,7 @@ This project adheres to [Semantic Versioning](http://semver.org/).
 
 ### Dependencies
 - Dropped `crossterm`, `filesize`, `dirs`, `same-file`, `chrono` (unmaintained, RUSTSEC-2026-0543), `config` and `ctrlc`; 77 crates in the build graph instead of about 130. TOML is read with `toml`, times are split into fields by `tz-rs` on every Unix, and the Ctrl-C handler uses `sigaction` or `SetConsoleCtrlHandler`. On Windows the config directory is now read from `%APPDATA%` directly.
+- Added `mimalloc` for the musl builds, which now need a C compiler for musl.
 
 ### Verification
 - The tree algorithms (child lists, pre-order, size totals, hard-link deduplication, `--prune`, `--dirs-only`, `--min-size`) have written specifications that `cargo test` checks for every tree of up to 6 entries at every root position. The walk is tested against the `ignore` crate's walker on handcrafted and randomly generated trees with ignore files.
