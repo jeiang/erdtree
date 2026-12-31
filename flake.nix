@@ -124,6 +124,8 @@
             inherit (s) checks;
             # Language servers for local editing; rust-analyzer comes from devToolchain.
             packages = [
+              pkgs.cargo-dist
+              pkgs.cargo-deny
               pkgs.nixd
               pkgs.bash-language-server
               pkgs.basedpyright
