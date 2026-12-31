@@ -2,7 +2,7 @@ use std::process::Command;
 
 #[test]
 fn readme_usage_matches_help() {
-    let readme = std::fs::read_to_string("README.md").expect("read README.md");
+    let readme = std::fs::read_to_string("README.md").expect("read README.md").replace("\r\n", "\n");
     let expected = readme
         .split("$ erd --help\n")
         .nth(1)
@@ -15,6 +15,6 @@ fn readme_usage_matches_help() {
         .output()
         .expect("run erd --help");
     assert!(out.status.success(), "erd --help failed: {:?}", out.status);
-    let actual = String::from_utf8_lossy(&out.stdout);
+    let actual = String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n");
     assert_eq!(actual.trim_end(), expected.trim_end());
 }
