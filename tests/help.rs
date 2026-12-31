@@ -2,7 +2,9 @@ use std::process::Command;
 
 #[test]
 fn readme_usage_matches_help() {
-    let readme = std::fs::read_to_string("README.md").expect("read README.md").replace("\r\n", "\n");
+    let readme = std::fs::read_to_string("README.md")
+        .expect("read README.md")
+        .replace("\r\n", "\n");
     let expected = readme
         .split("$ erd --help\n")
         .nth(1)
