@@ -43,8 +43,9 @@
             root = ./.;
             fileset = lib.fileset.unions [
               (craneLib.fileset.commonCargoSources ./.)
-              # Integration test fixtures are not Cargo sources.
+              # Integration test fixtures and README are not Cargo sources.
               ./tests
+              ./README.md
             ];
           };
 
@@ -124,6 +125,8 @@
             inherit (s) checks;
             # Language servers for local editing; rust-analyzer comes from devToolchain.
             packages = [
+              pkgs.cargo-dist
+              pkgs.cargo-deny
               pkgs.nixd
               pkgs.bash-language-server
               pkgs.basedpyright
