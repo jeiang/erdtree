@@ -43,8 +43,9 @@
             root = ./.;
             fileset = lib.fileset.unions [
               (craneLib.fileset.commonCargoSources ./.)
-              # Integration test fixtures are not Cargo sources.
+              # Integration test fixtures and README are not Cargo sources.
               ./tests
+              ./README.md
             ];
           };
 
